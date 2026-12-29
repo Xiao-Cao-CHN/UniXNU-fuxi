@@ -208,6 +208,57 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_reboot_bootloader,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_reboot_bootloader, "I", d_reboot_bootloader);
 
+// hw.fuxi_video: VideoToolbox's paravirtualized codecs since the boot (QcomIris kernel/VtHost.cpp) and the VPU (VideoProbe.cpp), read
+// only. Two readings a known time apart give the frames a second decoded and encoded.
+extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_frames_in __attribute__((weak_import)),
+    vt_host_frames_out __attribute__((weak_import)), vt_host_frames_dropped __attribute__((weak_import)),
+    vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
+extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+extern char vt_host_trace[8][112] __attribute__((weak_import));   // 8 with QCOM_IRIS_HEAP_TABLES
+extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
+extern char native_video_fw_error[6][200] __attribute__((weak_import));
+extern volatile uint32_t native_video_fw_errors __attribute__((weak_import));
+
+static int unixnu_fuxi_video SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&vt_host_sessions || !&vt_host_trace_count || !&native_video_fw_errors) return ENOTSUP;
+    char out[1536];
+    int at = snprintf(out, sizeof(out), "sessions=%u in=%u out=%u dropped=%u errors=%u last=%u/%d fwerrors=%u\n", vt_host_sessions,
+                      vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage,
+                      vt_host_error_value, native_video_fw_errors);
+    const uint32_t lines = vt_host_trace_count;
+    for (uint32_t i = lines > 8 ? lines - 8 : 0; i < lines && at < (int)sizeof(out) - 114; ++i)
+        at += snprintf(out + at, sizeof(out) - (size_t)at, "%.111s%s", vt_host_trace[i % 8],
+                       strnstr(vt_host_trace[i % 8], "\n", sizeof(vt_host_trace[0])) ? "" : "\n");
+    if (native_video_fw_errors && at < (int)sizeof(out) - 210)
+        at += snprintf(out + at, sizeof(out) - (size_t)at, "fw: %.199s\n", native_video_fw_error[0]);
+    return SYSCTL_OUT(req, out, (size_t)at + 1);
+}
+static const char d_fuxi_video[] BDE_DC = "Video codec sessions, frames, errors and the host's last lines";
+SYSCTL_PROC(_hw, OID_AUTO, fuxi_video,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_fuxi_video, "A", d_fuxi_video);
+
+extern uint32_t qcom_qsh_gyro_status_text(char *out, uint32_t capacity) __attribute__((weak_import));   // QcomQshSensors
+extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));                              // ShengQrtr.c
+
+static int unixnu_fuxi_gyro SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&qcom_qsh_gyro_status_text) return ENOTSUP;
+    char out[768];
+    uint32_t at = qcom_qsh_gyro_status_text(out, sizeof(out) - 128);
+    if (!at) return ENOTSUP;
+    if (&native_qrtr_stats)
+        at += (uint32_t)snprintf(out + at, sizeof(out) - at, " qrtr_in=%d out=%d refused=%d resume=%d late=%d owed=%d", native_qrtr_stats[2],
+                                 native_qrtr_stats[4], native_qrtr_stats[5], native_qrtr_stats[14], native_qrtr_stats[15] & 0xffff,
+                                 (int)((uint32_t)native_qrtr_stats[15] >> 16));
+    return SYSCTL_OUT(req, out, (size_t)at + 1);
+}
+static const char d_fuxi_gyro[] BDE_DC = "Gyro stream, requests, camera window reads and IPC router flow control";
+SYSCTL_PROC(_hw, OID_AUTO, fuxi_gyro,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_fuxi_gyro, "A", d_fuxi_gyro);
+
 /* TMP_CAMDBG: temporary live camera MMIO/bisect debug sysctl (removed after bring-up) */
 static int unixnu_fuxi_cam_dbg SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
