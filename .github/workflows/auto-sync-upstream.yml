@@ -1,0 +1,100 @@
+name: auto-sync-upstream
+
+# Automatically keep this fork in sync with the upstream fuxi device repo
+# (both main and the active night/integration branch), preserving the fork's
+# 12+512GB SKU / 128 GiB iOS Data changes. After a new merge is pushed, trigger
+# a fresh package build (or let the running build finish and the auto-retry
+# watcher will rebuild the new main).
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auto-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge upstream updates and trigger package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/UniXNU/unixnu-fuxi.git
+          git fetch --no-tags upstream main night/integration
+
+          changed=0
+          for ref in upstream/main upstream/night/integration; do
+            if git merge-base --is-ancestor "$ref" HEAD; then
+              echo "$ref already contained in main"
+              continue
+            fi
+            short=$(git rev-parse --short "$ref")
+            echo "merging $ref ($short)"
+            if ! git merge --no-edit -m "Merge $ref ($short) into fork main" "$ref"; then
+              echo "::error::Merge conflict merging $ref; aborting sync (fork main left untouched)"
+              git merge --abort || true
+              exit 1
+            fi
+            changed=1
+          done
+
+          if [ "$changed" = "0" ]; then
+            echo "upstream unchanged; nothing to do"
+            exit 0
+          fi
+
+          # Our device configuration must survive every automatic merge.
+          grep -q 'last_lba = 124331002' board.toml
+          grep -q 'data_gib = 128' board.toml
+          python3 -c "import tomllib; tomllib.load(open('board.toml','rb'))"
+
+          git push origin HEAD:main
+          NEW_SHA=$(git rev-parse HEAD)
+          echo "pushed $NEW_SHA"
+
+          # Drop stale QUEUED runs for older commits; never interrupt a build
+          # that already acquired a macOS runner (in_progress).
+          gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=20" \
+            --jq ".workflow_runs[] | select(.status == \"queued\" and .head_sha != \"$NEW_SHA\") | .id" |
+          while read -r id; do
+            if [ -n "$id" ]; then
+              echo "cancelling stale queued package run $id"
+              gh api -X POST "repos/$REPO/actions/runs/$id/cancel" --silent || true
+            fi
+          done
+
+          sleep 3
+          active=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | length')
+          if [ "$active" = "0" ]; then
+            gh workflow run package.yml -R "$REPO" --ref main \
+              -f use_github_hosted=true \
+              -f ram=12gb \
+              -f init_data=true \
+              -f root_image=true \
+              -f ios_air_cache=true \
+              -f data_size_gib=128
+            echo "dispatched package for $NEW_SHA"
+          else
+            echo "$active package run(s) still active; the watcher will rebuild $NEW_SHA when they finish"
+          fi
