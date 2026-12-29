@@ -6,8 +6,8 @@ Target: **iOS 27.0.1 (`24A446`, V57AP)** — 16 KiB CPU / 4 KiB GPU hybrid, `Nat
 
 ## Build & Boot
 
-1. Run `.github/workflows/package.yml` (`macos-26`, `ram=12gb`; optional `root_image=true` for first-time `userdata-root-sparse.img` generation). Official HyperOS firmware inputs are extracted automatically.
-2. First install (12+256 GB LUN 0 `userdata`):
+1. Run `.github/workflows/package.yml` on **your own GitHub fork** with `use_github_hosted=true` (`macos-26`, `ram=12gb`, `init_data=true`, `root_image=true` for the first install's `userdata-root-sparse.img`). Official HyperOS firmware inputs are extracted automatically. The default `data_size_gib` follows `board.toml` (`128` GiB for iOS).
+2. First install (12+512 GB LUN 0 `userdata`, 128 GiB iOS Data; **this overwrites the whole Android `userdata` partition**):
    ```sh
    fastboot flash userdata userdata-root-sparse.img
    fastboot reboot bootloader

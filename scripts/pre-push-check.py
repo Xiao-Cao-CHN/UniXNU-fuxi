@@ -32,6 +32,12 @@ FORBIDDEN_PATTERNS = (
     'fuxi-sensord', 'FuxiAppleID', 'QcomXnuUsbDebug',
 )
 
+# (first_lba, last_lba, lba_bytes) for the stock LUN 0 userdata GPT entries of fuxi.
+FUXI_USERDATA_GEOMETRY = (
+    (3110976, 62165000, 4096),    # 12+256GB SKU, 241,885,286,400 B
+    (3110976, 124331002, 4096),   # 12+512GB SKU, 496,517,230,592 B
+)
+
 
 class CheckFailure(RuntimeError):
     pass
@@ -70,8 +76,15 @@ def check_configs():
         raise CheckFailure('board.toml [payload.runtime].skip_setup must be true')
 
     ud = board.get('userdata', {})
-    if (ud.get('first_lba'), ud.get('last_lba'), ud.get('lba_bytes')) != (3110976, 62165000, 4096):
-        raise CheckFailure(f'Unexpected 12+256GB fuxi LUN 0 userdata geometry: {ud}')
+    if (ud.get('first_lba'), ud.get('last_lba'), ud.get('lba_bytes')) not in FUXI_USERDATA_GEOMETRY:
+        raise CheckFailure(f'Unexpected fuxi LUN 0 userdata geometry (12+256GB 3110976..62165000 or 12+512GB 3110976..124331002, both 4096 B/LBA): {ud}')
+    data_gib = rt.get('data_gib')
+    if not isinstance(data_gib, int) or not 3 <= data_gib <= 1024:
+        raise CheckFailure(f'board.toml [payload.runtime].data_gib must be an integer in 3..1024 GiB, got {data_gib!r}')
+    # Root image (~16.3 GiB OS + SystemOS windows) + 1 GiB log reserve + metadata must fit beside Data.
+    capacity_gib = (ud['last_lba'] - ud['first_lba'] + 1) * ud['lba_bytes'] / (1 << 30)
+    if data_gib + 20 > capacity_gib:
+        raise CheckFailure(f'board.toml [payload.runtime].data_gib = {data_gib} does not fit in the {capacity_gib:.2f} GiB userdata partition beside root/log')
 
     kernel_args = board['payload']['kernel_args']
     cmdline = ' '.join(kernel_args)

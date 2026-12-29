@@ -13,7 +13,7 @@ on:
         type: boolean
         default: false
       ram:
-        description: "UEFI RAM memory-map target (default: 12gb for 12+256GB Xiaomi 13)"
+        description: "UEFI RAM memory-map target (default: 12gb for 12GB Xiaomi 13: 12+512GB or 12+256GB)"
         type: choice
         options: ["12gb", "8gb", "all"]
         default: "12gb"
@@ -30,7 +30,7 @@ on:
         type: boolean
         default: true
       data_size_gib:
-        description: "Optional Data partition size in GiB (empty: board.toml default 195)"
+        description: "Optional Data partition size in GiB (empty: board.toml default 128)"
         type: string
         default: ""
       unique_chip_id:
@@ -42,7 +42,7 @@ on:
         type: boolean
         default: true
       root_image:
-        description: "Also build Android sparse userdata root image (userdata-root-sparse.img)"
+        description: "Also build Android sparse userdata root image (userdata-root-sparse.img, required for first install)"
         type: boolean
         default: false
       data_seed_url:
@@ -252,12 +252,20 @@ jobs:
           if [ -z "$INPUT_SEED" ] && [ -z "$SECRET_SEED" ]; then
             echo "::notice::Using public default platform seed 00000001 (aks-data-identity=2 generates a unique AKS identity per device on first boot)."
           fi
-          python3 - "$SEED" <<'PY'
-          import hashlib, os, sys
+          python3 - "$SEED" "$INPUT_DATA_GIB" <<'PY'
+          import hashlib, os, sys, tomllib
+          from pathlib import Path
           seed = sys.argv[1].lower()
+          data_gib = sys.argv[2].strip()
+          if not data_gib:
+              board = tomllib.loads(Path('device/board.toml').read_text())
+              data_gib = str(int(board.get('payload', {}).get('runtime', {}).get('data_gib', 195)))
+          if not data_gib.isdigit() or not 3 <= int(data_gib) <= 1024:
+              raise SystemExit(f'data_size_gib must be an integer in 3..1024 GiB (make-data-seed limit), got {data_gib}')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write('seed=' + seed + '\n')
-              out.write('key=fuxi-data-seed-v1-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+              out.write('data_gib=' + data_gib + '\n')
+              out.write('key=fuxi-data-seed-v1-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '-' + data_gib + 'gib\n')
           PY
 
       - uses: actions/cache/restore@v4
@@ -422,7 +430,7 @@ jobs:
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
-          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+          UNIXNU_DATA_GIB: ${{ steps.seed-key.outputs.data_gib }}
           UNIXNU_IOS_AIR_CACHE: ${{ inputs.ios_air_cache && '1' || '0' }}
           GITHUB_TOKEN: ${{ github.token }}
           INIT_DATA: ${{ inputs.init_data }}

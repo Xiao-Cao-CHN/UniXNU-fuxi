@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build reproducible runtime inputs (195 GiB Data seed, unified NGPUADD2 addon, 16 KiB owner trust cache)
+"""Build reproducible runtime inputs (Data seed sized by board.toml data_gib / UNIXNU_DATA_GIB, unified NGPUADD2 addon, 16 KiB owner trust cache)
 for Xiaomi 13 (fuxi) on V57AP iOS 27.0.1 (24A446).
 
 Invoked by unixnu.runtime with --request <request.json>:
-  - Persistent 195 GiB APFS Data seed (DBRDISK1) with --skip-setup (skips OOBE/Setup Assistant)
+  - Persistent APFS Data seed (DBRDISK1; 128 GiB default, UNIXNU_DATA_GIB overrides) with --skip-setup (skips OOBE/Setup Assistant)
   - NativeAdrenoMetal.bundle from UniXNU/NativeMetal (--target ios27 --pagesize 16384, opt-in --ios-air-cache)
   - AppleAuthStore (libunixnu_apple_auth_store.dylib + unixnu-anisetted + optional unixnu-sapd)
   - QcomCellularAgent (fuxi-cellular LaunchDaemon for SDX70 CommCenter pdp_ip0 networking)
