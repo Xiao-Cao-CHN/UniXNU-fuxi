@@ -1,7 +1,8 @@
 name: package
 
 # Builds and packages Xiaomi 13 (fuxi, SM8550) iOS 27.0.1 (24A446, V57AP) images
-# on macos-26 using UniXNU/UniXNU, UniXNU/NativeMetal, and UniXNU/uefi-fuxi.
+# on macos-26 (GitHub-hosted macos-26-intel: 4 vCPU / 14 GB) or a self-hosted unixnu-32g runner,
+# using UniXNU/UniXNU, UniXNU/NativeMetal, and UniXNU/uefi-fuxi.
 # Works zero-config: extracts required firmware from the official Xiaomi 13 HyperOS ROM
 # (cached across runs) and uses public default platform seed 00000001 with aks-data-identity=2.
 
@@ -9,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       use_github_hosted:
-        description: "Run on GitHub-hosted macos-26 instead of the self-hosted unixnu-32g runner"
+        description: "Run on GitHub-hosted macos-26-intel (x64, 4 vCPU / 14 GB) instead of the self-hosted unixnu-32g runner"
         type: boolean
         default: false
       ram:
@@ -59,7 +60,8 @@ permissions:
 
 jobs:
   package:
-    runs-on: ${{ inputs.use_github_hosted && fromJSON('"macos-26"') || fromJSON('["self-hosted", "macOS", "X64", "unixnu-32g"]') }}
+    # Hosted arm64 macos-26 has only ~8 GB RAM and long queues; macos-26-intel gives 4 vCPU / 14 GB with the same Xcode 26.6.
+    runs-on: ${{ inputs.use_github_hosted && fromJSON('"macos-26-intel"') || fromJSON('["self-hosted", "macOS", "X64", "unixnu-32g"]') }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
