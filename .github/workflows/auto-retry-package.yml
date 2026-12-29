@@ -2,8 +2,13 @@ name: auto-retry-package
 
 # Hosted macOS arm64 runners are often capacity-constrained: a queued run that
 # cannot acquire a runner within 15 minutes is cancelled before it executes any
-# step. Re-dispatch package automatically until a run actually starts or
-# finishes, so the build does not depend on a local machine staying online.
+# step. This workflow runs on ubuntu-latest (no macOS queue) and keeps
+# re-dispatching package until a run actually starts and finishes, so the build
+# does not depend on a local machine staying online.
+#
+# Note: runs dispatched with GITHUB_TOKEN do not emit further workflow_run
+# events, so this job watches the whole retry cycle in one loop and re-dispatches
+# itself before its 6-hour job limit.
 
 on:
   schedule:
@@ -24,39 +29,75 @@ concurrency:
 jobs:
   retry:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     steps:
-      - name: Re-dispatch package if the last attempt never got a runner
+      - name: Watch and re-dispatch package until a run actually builds
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          SHA=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          runs=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=30")
-          active=$(echo "$runs" | jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress")] | length')
-          if [ "$active" -gt 0 ]; then
-            echo "package run already queued/in progress ($active); nothing to do"
-            exit 0
-          fi
-          if echo "$runs" | jq -e --arg sha "$SHA" '[.workflow_runs[] | select(.head_sha==$sha and .conclusion=="success")] | length > 0' >/dev/null; then
-            echo "a successful package run already exists for $SHA; stop retrying"
-            exit 0
-          fi
-          latest=$(echo "$runs" | jq -r --arg sha "$SHA" '[.workflow_runs[] | select(.head_sha==$sha and .status=="completed")] | sort_by(.created_at) | last | .id // empty')
-          if [ -n "$latest" ]; then
-            steps=$(gh api "repos/$REPO/actions/runs/$latest/jobs" --jq '[.jobs[].steps | length] | add // 0')
-            if [ "${steps:-0}" -gt 0 ]; then
-              echo "latest completed run $latest executed $steps step entries; assuming a real build failure and not auto-retrying"
-              exit 0
-            fi
-            echo "latest run $latest never acquired a runner (no steps); re-dispatching"
-          fi
-          gh workflow run package.yml -R "$REPO" --ref main \
-            -f use_github_hosted=true \
-            -f ram=12gb \
-            -f init_data=true \
-            -f root_image=true \
-            -f ios_air_cache=true \
-            -f data_size_gib=128
-          echo "dispatched package for $SHA"
+          python3 - <<'PY'
+          import json, os, subprocess, time, datetime
+
+          REPO = os.environ["REPO"]
+          DEADLINE = time.time() + 335 * 60
+          ARGS = ["-f", "use_github_hosted=true", "-f", "ram=12gb", "-f", "init_data=true",
+                  "-f", "root_image=true", "-f", "ios_air_cache=true", "-f", "data_size_gib=128"]
+
+          def log(msg):
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+              print(f"[{ts}Z] {msg}", flush=True)
+
+          def gh(*args):
+              r = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if r.returncode != 0:
+                  raise RuntimeError((r.stderr or r.stdout).strip())
+              return r.stdout.strip()
+
+          def runs():
+              out = gh("api", f"repos/{REPO}/actions/workflows/package.yml/runs?per_page=30")
+              return json.loads(out).get("workflow_runs", [])
+
+          def step_count(run_id):
+              out = gh("api", f"repos/{REPO}/actions/runs/{run_id}/jobs")
+              jobs = json.loads(out).get("jobs", [])
+              return sum(len(j.get("steps") or []) for j in jobs)
+
+          log(f"auto-retry watcher started for {REPO}")
+          while time.time() < DEADLINE:
+              try:
+                  rs = runs()
+                  active = [r for r in rs if r["status"] in ("queued", "in_progress")]
+                  if active:
+                      a = active[0]
+                      log(f"active package run {a['id']} sha={a['head_sha'][:8]} status={a['status']}")
+                      time.sleep(30)
+                      continue
+
+                  sha = gh("api", f"repos/{REPO}/commits/main", "--jq", ".sha")
+                  if any(r["head_sha"] == sha and r["conclusion"] == "success" for r in rs):
+                      log(f"successful package run already exists for {sha[:8]}; stopping")
+                      break
+                  completed = [r for r in rs if r["head_sha"] == sha and r["status"] == "completed"]
+                  if completed:
+                      latest = completed[0]
+                      steps = step_count(latest["id"])
+                      if steps > 0:
+                          log(f"latest completed run {latest['id']} executed {steps} step entries ({latest['conclusion']}); real build failure, stopping")
+                          break
+                      log(f"run {latest['id']} ended {latest['conclusion']} without acquiring a runner (0 steps); re-dispatching")
+
+                  gh("workflow", "run", "package.yml", "-R", REPO, "--ref", "main", *ARGS)
+                  log(f"dispatched package for {sha[:8]}")
+                  time.sleep(25)
+              except Exception as e:
+                  log(f"error: {e}")
+                  time.sleep(45)
+
+          else:
+              log("time budget reached; chaining a fresh auto-retry watcher")
+              try:
+                  gh("workflow", "run", "auto-retry-package.yml", "-R", REPO, "--ref", "main")
+              except Exception as e:
+                  log(f"chain dispatch failed: {e}")
+          PY
