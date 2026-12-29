@@ -1,0 +1,31 @@
+name: probe-intel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        run: |
+          sw_vers
+          uname -m
+          df -h /
+          echo "=== xcode ==="
+          ls -d /Applications/Xcode_26*.app
+          echo "=== brew prefix ==="
+          brew --prefix
+          ls /usr/local/opt | grep -E "llvm|lld|dtc|cmake|ninja|bison|mtools|pkgconf|rustup|zstd|openssl|glslang|erofs|ipsw" || true
+          echo "=== llvm@20 bin ==="
+          ls /usr/local/opt/llvm@20/bin 2>/dev/null | tr '\n' ' ' | head -c 3000; echo
+          echo "=== which ==="
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd fsck.erofs lld-link llvm-rc llvm-lib llvm-objcopy llvm-nm rustup cargo bison flex m4 meson autoconf automake libtool go; do
+            p=$(command -v "$t" 2>/dev/null || true)
+            [ -z "$p" ] && [ -x "/usr/local/opt/llvm@20/bin/$t" ] && p="/usr/local/opt/llvm@20/bin/$t"
+            printf "%-18s %s\n" "$t" "${p:-MISSING}"
+          done
+          echo "=== other brew dirs ==="
+          ls /usr/local/opt/llvm@20/bin 2>/dev/null | grep -E "^(ld64\.lld|lld|lld-link|llvm-lib|llvm-rc|llvm-objcopy|llvm-nm)$" || true
+          ls /usr/local/Cellar 2>/dev/null | tr '\n' ' '; echo
