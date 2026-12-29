@@ -1,0 +1,62 @@
+name: auto-retry-package
+
+# Hosted macOS arm64 runners are often capacity-constrained: a queued run that
+# cannot acquire a runner within 15 minutes is cancelled before it executes any
+# step. Re-dispatch package automatically until a run actually starts or
+# finishes, so the build does not depend on a local machine staying online.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_run:
+    workflows: ["package"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: auto-retry-package
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Re-dispatch package if the last attempt never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SHA=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          runs=$(gh api "repos/$REPO/actions/workflows/package.yml/runs?per_page=30")
+          active=$(echo "$runs" | jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress")] | length')
+          if [ "$active" -gt 0 ]; then
+            echo "package run already queued/in progress ($active); nothing to do"
+            exit 0
+          fi
+          if echo "$runs" | jq -e --arg sha "$SHA" '[.workflow_runs[] | select(.head_sha==$sha and .conclusion=="success")] | length > 0' >/dev/null; then
+            echo "a successful package run already exists for $SHA; stop retrying"
+            exit 0
+          fi
+          latest=$(echo "$runs" | jq -r --arg sha "$SHA" '[.workflow_runs[] | select(.head_sha==$sha and .status=="completed")] | sort_by(.created_at) | last | .id // empty')
+          if [ -n "$latest" ]; then
+            steps=$(gh api "repos/$REPO/actions/runs/$latest/jobs" --jq '[.jobs[].steps | length] | add // 0')
+            if [ "${steps:-0}" -gt 0 ]; then
+              echo "latest completed run $latest executed $steps step entries; assuming a real build failure and not auto-retrying"
+              exit 0
+            fi
+            echo "latest run $latest never acquired a runner (no steps); re-dispatching"
+          fi
+          gh workflow run package.yml -R "$REPO" --ref main \
+            -f use_github_hosted=true \
+            -f ram=12gb \
+            -f init_data=true \
+            -f root_image=true \
+            -f ios_air_cache=true \
+            -f data_size_gib=128
+          echo "dispatched package for $SHA"
