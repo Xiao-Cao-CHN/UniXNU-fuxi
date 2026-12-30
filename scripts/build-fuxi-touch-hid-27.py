@@ -424,13 +424,14 @@ def main():
                         extra=['-I', flash_dir], is_cpp=False)
     compile_from_record(cxx_rec, pkg / 'FuxiSleep.cpp', OUT / 'FuxiSleep.o',
                         extra=['-I', pkg, '-I', fts_dir, '-I', ROOT / 'drivers/ArmCpu'], is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'FuxiSleepStats.cpp', OUT / 'FuxiSleepStats.o', extra=['-I', pkg], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'ShengPowerPolicy.cpp', OUT / 'ShengPowerPolicy.o',
                         extra=['-I', pkg], is_cpp=True)
     compile_from_record(c_rec, pkg / 'ShengScm.c', OUT / 'ShengScm.o', extra=['-I', pkg], is_cpp=False)
     core_objects += [
         OUT / 'HidInputProbe.o', OUT / 'FuxiTouchProbe.o', OUT / 'FuxiButtonProbe.o',
         OUT / 'FuxiHapticsProbe.o', OUT / 'FuxiFlashProbe.o', OUT / 'QcomPmicFlashService.late.o',
-        OUT / 'QcomPmicFlashSysctl.o', OUT / 'FuxiSleep.o',
+        OUT / 'QcomPmicFlashSysctl.o', OUT / 'FuxiSleep.o', OUT / 'FuxiSleepStats.o',
         OUT / 'ShengPowerPolicy.o', OUT / 'ShengScm.o',
     ]
     for src in (fts_dir / 'FtsProtocol.c', fts_dir / 'FtsTouchCore.c', geni_spi_dir / 'GeniSpi.c', pkg / 'QcomRpmh.c'):
@@ -488,6 +489,12 @@ def main():
                         extra=['-I', cs35_dir / 'include'], is_cpp=False)
     compile_from_record(c_rec, cs35_dir / 'src/QcomFuxiAudioRt.c', ioa2_out / 'QcomFuxiAudioRt.o',
                         extra=['-I', cs35_dir / 'include'], is_cpp=False)
+    compile_from_record(c_rec, cs35_dir / 'src/QcomCs35l41Dsp.c', ioa2_out / 'QcomCs35l41Dsp.o',
+                        extra=['-I', cs35_dir / 'include'], is_cpp=False)
+    # vnode and vfs calls
+    compile_from_record(bsd_rec, pkg / 'AudioFirmware.c', ioa2_out / 'AudioFirmware.o',
+                        extra=['-I', pkg, '-I', cs35_dir / 'include', '-Wno-error'], is_cpp=False)
+    compile_from_record(c_rec, pkg / 'Ext4File.c', ioa2_out / 'Ext4File.o', extra=['-I', pkg], is_cpp=False)
     audio_inc = [
         '-I', pkg, '-I', ioa2_dir / 'include', '-I', cs35_dir / 'include',
         '-I', haptics_dir, '-I', sdx70_dir / 'include', '-Wno-error', '-w',
@@ -498,6 +505,9 @@ def main():
         ioa2_out / 'NativeIOA2Audio.late.o',
         ioa2_out / 'IOAudio2Bindings.o',
         ioa2_out / 'QcomCs35l41.o',
+        ioa2_out / 'QcomCs35l41Dsp.o',
+        ioa2_out / 'AudioFirmware.o',
+        ioa2_out / 'Ext4File.o',
         ioa2_out / 'QcomFuxiAudioRt.o',
         OUT / 'AudioProbe.o',
     ]

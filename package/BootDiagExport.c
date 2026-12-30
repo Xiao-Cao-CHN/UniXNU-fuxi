@@ -21,6 +21,14 @@ extern bool fuxi_board_clock_monotonic_active(void) __attribute__((weak_import))
 extern int fuxi_board_clock_monotonic_usecs(uint64_t sample[2]) __attribute__((weak_import));
 extern int boot_reset_bootloader(char *text, unsigned cap) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *text, unsigned cap) __attribute__((weak_import));
+extern int fuxi_sleep_auto_control(int set, int value) __attribute__((weak_import));
+extern int fuxi_sleep_after_control(int set, int value) __attribute__((weak_import));
+extern int fuxi_sleep_test_control(int set, int value) __attribute__((weak_import));
+extern int fuxi_sleep_modem_wake_control(int set, int value) __attribute__((weak_import));
+extern int fuxi_sleep_ack(void) __attribute__((weak_import));
+extern int fuxi_sleep_text(char *text, unsigned capacity) __attribute__((weak_import));
+extern int fuxi_soc_sleep_text(char *text, unsigned capacity) __attribute__((weak_import));
+extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
 /* TMP_CAMDBG */
 extern int qcom_camera_dbg_cmd(const char *cmd, char *out, uint32_t cap) __attribute__((weak_import));
 
@@ -80,17 +88,20 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_console_log,
 // Monotonic clock sysctls expected by XNU clock_initialize_calendar, PerfPowerServices, locationd, and timed.
 // Matches stock AppleDialogSPMIPMURTC OIDs (0x4914140..0x4914238): CTLFLAG_KERN on all 4 OIDs,
 // 4-byte IU kern.monotonicclock, 8B/16B kern.monotonicclock_usecs, and RW+ANYBODY kern.monotoniclock_offset_usecs.
-// Uses PMK8550 hardware RTC when board-clock!=0 is active, otherwise 1-us mach_continuous_time().
+// Uses PMK8550 hardware RTC when board-clock!=0 is active, otherwise the architected counter in 1-us units. The counter runs through
+// system sleep (kalama.dtsi arch_timer has no arm,no-tick-in-suspend), which clock_wakeup_calendar relies on: it takes the time slept
+// from this clock's advance over mach_absolute_time, so a clock derived from mach_continuous_time would measure no sleep at all.
 static int fuxi_read_monotonic_clock(uint64_t sample[2]) {
     if (&fuxi_board_clock_monotonic_active && fuxi_board_clock_monotonic_active() &&
         &fuxi_board_clock_monotonic_usecs) {
         return fuxi_board_clock_monotonic_usecs(sample);
     }
-    const uint64_t cont = mach_continuous_time();
+    uint64_t counter = 0, hz = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
     const uint64_t abs_ticks = mach_absolute_time();
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(cont, &ns);
-    sample[0] = ns / 1000ULL;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(counter));
+    if (hz == 0) return EIO;
+    sample[0] = counter / hz * 1000000ULL + counter % hz * 1000000ULL / hz;
     sample[1] = abs_ticks;
     return 0;
 }
@@ -251,6 +262,7 @@ extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_
     vt_host_frames_out __attribute__((weak_import)), vt_host_frames_dropped __attribute__((weak_import)),
     vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
 extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+extern volatile uint32_t vt_host_writer_waits[12] __attribute__((weak_import)), vt_host_copies[3] __attribute__((weak_import));
 extern char vt_host_trace[8][112] __attribute__((weak_import));   // 8 with QCOM_IRIS_HEAP_TABLES
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
 extern char native_video_fw_error[6][200] __attribute__((weak_import));
@@ -259,10 +271,17 @@ extern volatile uint32_t native_video_fw_errors __attribute__((weak_import));
 static int unixnu_fuxi_video SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     if (!&vt_host_sessions || !&vt_host_trace_count || !&native_video_fw_errors) return ENOTSUP;
-    char out[1536];
+    char out[1792];
     int at = snprintf(out, sizeof(out), "sessions=%u in=%u out=%u dropped=%u errors=%u last=%u/%d fwerrors=%u\n", vt_host_sessions,
                       vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage,
                       vt_host_error_value, native_video_fw_errors);
+    // The frames of recordings: how many waited for the GPU to finish them, for how long, and the copies into the encoder's buffers.
+    if (&vt_host_writer_waits && &vt_host_copies) {
+        const volatile uint32_t *n = vt_host_writer_waits, *c = vt_host_copies;
+        at += snprintf(out + at, sizeof(out) - (size_t)at,
+                       "encoder frames=%u waited=%u us=%u max=%u gave up=%u | <1ms %u <2 %u <4 %u <8 %u <16 %u more %u | unnamed=%u | "
+                       "copies=%u us=%u max=%u\n", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], c[0], c[1], c[2]);
+    }
     const uint32_t lines = vt_host_trace_count;
     for (uint32_t i = lines > 8 ? lines - 8 : 0; i < lines && at < (int)sizeof(out) - 114; ++i)
         at += snprintf(out + at, sizeof(out) - (size_t)at, "%.111s%s", vt_host_trace[i % 8],
@@ -295,6 +314,139 @@ static const char d_fuxi_gyro[] BDE_DC = "Gyro stream, requests, camera window r
 SYSCTL_PROC(_hw, OID_AUTO, fuxi_gyro,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             unixnu_fuxi_gyro, "A", d_fuxi_gyro);
+// Battery, charger DSP and adapter session as ShengBattery.cpp last read them; the read itself touches no hardware.
+extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+extern volatile int32_t native_charge_thermal_stats[18] __attribute__((weak_import));
+static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&native_battery_stats || !&native_charger_stats || !&native_charger_auth_stats || !&native_charge_thermal_stats)
+        return ENOTSUP;
+    const volatile int32_t *b = native_battery_stats, *c = native_charger_stats,
+                           *a = native_charger_auth_stats, *t = native_charge_thermal_stats;
+    char text[1280];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    static const char kFormat[] BDE_DC =
+        "battery: pct=%d mv=%d ma=%d temp=%d flags=%x full=%d design=%d cycles=%d\n"
+        "charger: online=%d type=%d adapter=%d real=%d icl=%d max=%d mv=%d ma=%d status=%d chgtype=%d level=%d fcc=%d watts=%d auth=%x\n"
+        "session: state=%d attach=%d result=%d last=%d gauge=%d adapter=%d pending=%x reads=%d writes=%d errors=%d timeouts=%d retries=%d host=%d valid=%x\n"
+        "adapter: svid=%x pdo2=%08x id=%08x apdo=%d watts=%d fast=%d pps_ptf=%d version=%x mv=%d temp=%d pd_state=%d uvdm=%d verify=%d\n"
+        "pump: ok=%d ibus=%d vbus=%d vbat=%d fg_fast=%d\n"
+        "thermal: flags=%x shell=%d quiet=%d cpu=%d pa0=%d chg0=%d usb=%d level=%d/%d wireless=%d/%d sets=%d res=%d/%d faults=%d ticks=%d\n";
+    const int n = snprintf(text, sizeof text, kFormat,
+        b[1], b[2], b[3], b[4], b[5], b[11], b[12], b[13],
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13],
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13],
+        a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[26], a[27], a[28], a[29], a[30], a[31],
+        a[21], a[22], a[23], a[24], a[25],
+        t[0], t[1], t[2], t[16], t[17], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+#pragma clang diagnostic pop
+    if (n < 0) return EINVAL;
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static const char d_charger_diag[] BDE_DC = "Read-only battery, charger and adapter session state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_charger_diag, "A", d_charger_diag);
+// Platform sleep (FuxiSleep.cpp; its header lists the test stages) and the SoC's own sleep counters (FuxiSleepStats.cpp).
+static int unixnu_sleep_int(struct sysctl_oid *oidp, struct sysctl_req *req, int (*control)(int, int)) {
+    int value = control(0, 0);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const int auth = unixnu_require_root(req);
+    if (auth) return auth;
+    switch (control(1, value)) {
+    case 0: return 0;
+    case -1: return ENOTSUP;
+    case -2: return EINVAL;
+    case -3: return EBUSY;
+    case -4: return EAGAIN;    // the test stage before this one has not passed
+    default: return EIO;
+    }
+}
+static int unixnu_sleep_ack_control(int set, int value) {
+    if (!set) return 0;
+    return value == 1 ? fuxi_sleep_ack() : -2;
+}
+static int unixnu_sleep_auto SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &fuxi_sleep_auto_control ? unixnu_sleep_int(oidp, req, fuxi_sleep_auto_control) : ENOTSUP;
+}
+static int unixnu_sleep_after SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &fuxi_sleep_after_control ? unixnu_sleep_int(oidp, req, fuxi_sleep_after_control) : ENOTSUP;
+}
+static int unixnu_sleep_test SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &fuxi_sleep_test_control ? unixnu_sleep_int(oidp, req, fuxi_sleep_test_control) : ENOTSUP;
+}
+static int unixnu_sleep_modem_wake SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &fuxi_sleep_modem_wake_control ? unixnu_sleep_int(oidp, req, fuxi_sleep_modem_wake_control) : ENOTSUP;
+}
+static int unixnu_sleep_ack SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &fuxi_sleep_ack ? unixnu_sleep_int(oidp, req, unixnu_sleep_ack_control) : ENOTSUP;
+}
+static int unixnu_sleep_string(struct sysctl_req *req, int (*text)(char *, unsigned)) {
+    char out[1280];
+    out[0] = '\0';
+    if (!req->oldptr) {
+        req->oldidx = sizeof(out);
+        return 0;
+    }
+    const int error = text(out, (unsigned)sizeof(out));
+    return error ? error : SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+static int unixnu_sleep_stat SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    return &fuxi_sleep_text ? unixnu_sleep_string(req, fuxi_sleep_text) : ENOTSUP;
+}
+static int unixnu_soc_sleep SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    return &fuxi_soc_sleep_text ? unixnu_sleep_string(req, fuxi_soc_sleep_text) : ENOTSUP;
+}
+static int unixnu_wifi_sleep_control(int set, int value) {
+    if (!set) return (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 2) return -2;
+    __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &sheng_wifi_sleep_off_enabled ? unixnu_sleep_int(oidp, req, unixnu_wifi_sleep_control) : ENOTSUP;
+}
+static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across system sleep (0 stay associated, 1 radio off, 2 also MHI M3)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
+static const char d_sleep_auto[] BDE_DC = "Automatic system sleep (0 held awake, 1 iOS sleeps by itself)";
+static const char d_sleep_after[] BDE_DC = "Seconds a sleep test lasts (5 to 20)";
+static const char d_sleep_test[] BDE_DC = "Write a sleep test stage 1 to 6; read the last result";
+static const char d_sleep_modem_wake[] BDE_DC = "The modem's doorbells end a system sleep (0 no, 1 yes)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_modem_wake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_sleep_modem_wake, "I", d_sleep_modem_wake);
+static const char d_sleep_ack[] BDE_DC = "Write 1 within 180 s of a sleep test or the phone is reset";
+static const char d_sleep_stat[] BDE_DC = "Platform sleep state";
+static const char d_soc_sleep[] BDE_DC = "AOSS, CX, DDR and subsystem sleep counters";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_sleep_auto, "I", d_sleep_auto);
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_sleep_after, "I", d_sleep_after);
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_sleep_test, "I", d_sleep_test);
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_ack, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_sleep_ack, "I", d_sleep_ack);
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_sleep_stat, "A", d_sleep_stat);
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_soc_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_soc_sleep, "A", d_soc_sleep);
+
+extern uint32_t sheng_gpu_held_level __attribute__((weak_import));
+static int unixnu_gpu_level_control(int set, int value) {
+    if (!set) return (int)__atomic_load_n(&sheng_gpu_held_level, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 8) return -2;
+    __atomic_store_n(&sheng_gpu_held_level, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+static int unixnu_gpu_level SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &sheng_gpu_held_level ? unixnu_sleep_int(oidp, req, unixnu_gpu_level_control) : ENOTSUP;
+}
+static const char d_gpu_level[] BDE_DC = "GPU level held for a measurement (0 governor, 1 to 8 for 220 to 680 MHz)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_level, "I", d_gpu_level);
 
 /* TMP_CAMDBG: temporary live camera MMIO/bisect debug sysctl (removed after bring-up) */
 static int unixnu_fuxi_cam_dbg SYSCTL_HANDLER_ARGS {

@@ -96,7 +96,8 @@ def os_mount(image, work):
         except subprocess.CalledProcessError as exc:
             last_exc = exc
             out_txt = exc.output.decode('utf-8', 'replace') if isinstance(exc.output, bytes) else str(exc.output)
-            if attempt == 5 or ('busy' not in out_txt.lower() and 'temporarily unavailable' not in out_txt.lower()):
+            # hdiutil answers in the language of the machine
+            if attempt == 5 or not any(w in out_txt.lower() for w in ('busy', 'temporarily unavailable', '资源忙', '资源暂时不可用')):
                 raise SystemExit(f'hdiutil attach failed (attempt {attempt}): {out_txt}') from exc
             time.sleep(attempt)
     if attached is None:
@@ -590,6 +591,8 @@ def _runtime_fingerprint(request: dict, device: Path, tree: Path, pagesize: int,
         device / 'scripts/build-appsync.py',
         device / 'scripts/stage-video-firmware.py',
         device / 'scripts/stage-camera-firmware.py',
+        device / 'scripts/stage-audio-firmware.py',
+        device / '.cache/firmware/fuxi/cs35l41',
         device / 'scripts/stage-cmcapture-v57.py',
         device / 'scripts/ipsw_remote.py',
         device / 'package/fuxi-logdump.m',
