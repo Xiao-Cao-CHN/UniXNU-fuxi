@@ -434,6 +434,68 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_ack, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_sleep_stat, "A", d_sleep_stat);
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_soc_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_soc_sleep, "A", d_soc_sleep);
 
+extern volatile uint64_t sheng_frame_gaps[12] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_frame_lag[8] __attribute__((weak_import));      // refreshes shown after the requested time: -2 to 4, unknown
+extern volatile uint32_t native_legacy_timed_present __attribute__((weak_import));
+static int unixnu_frames SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&sheng_frame_gaps) return ENOTSUP;
+    uint64_t v[12];
+    char out[384];
+    int at = 0;
+    for (unsigned i = 0; i < 12; i++) v[i] = req->oldptr ? __atomic_exchange_n(&sheng_frame_gaps[i], 0, __ATOMIC_RELAXED) : sheng_frame_gaps[i];
+    at = snprintf(out, sizeof out, "frames=%llu gaps=", v[0]);
+    for (unsigned i = 1; i < 10; i++) at += snprintf(out + at, sizeof out - (size_t)at, "%s%llu", i > 1 ? "," : "", v[i]);
+    at += snprintf(out + at, sizeof out - (size_t)at, " longest_us=%llu total_us=%llu", v[10], v[11]);
+    if (&native_legacy_frame_lag) for (unsigned i = 0; i < 8; i++)
+        at += snprintf(out + at, sizeof out - (size_t)at, "%s%u", i ? "," : " lag=",
+                       req->oldptr ? __atomic_exchange_n(&native_legacy_frame_lag[i], 0, __ATOMIC_RELAXED) : native_legacy_frame_lag[i]);
+    return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+static const char d_frames[] BDE_DC = "Refreshes between shown frames since the last read: 1 to 7, 8 to 30, longer";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_frames, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_frames, "A", d_frames);
+extern int sheng_edge_gpu_render_boost;
+static int unixnu_prime_rule_control(int set, int value) {
+    if (!set) return sheng_edge_gpu_render_boost;
+    if (value < 0 || value > 2) return -2;
+    __atomic_store_n(&sheng_edge_gpu_render_boost, value, __ATOMIC_RELEASE);
+    return 0;
+}
+static int unixnu_prime_rule SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return unixnu_sleep_int(oidp, req, unixnu_prime_rule_control);
+}
+static const char d_prime_rule[] BDE_DC = "Threads that get the prime core: 0 foreground, 1 GPU clients, 2 by demand (boot argument edge-gpu-render-boost)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_prime_rule, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_prime_rule, "I", d_prime_rule);
+static int unixnu_timed_present_control(int set, int value) {
+    if (!set) return (int)native_legacy_timed_present;
+    if (value < 0 || value > 1) return -2;
+    native_legacy_timed_present = (uint32_t)value;
+    return 0;
+}
+static int unixnu_timed_present SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &native_legacy_timed_present ? unixnu_sleep_int(oidp, req, unixnu_timed_present_control) : ENOTSUP;
+}
+static const char d_timed_present[] BDE_DC = "Swaps wait for the display time the compositor asked for (boot argument gop-timed-present)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_timed_present, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_timed_present, "I", d_timed_present);
+extern int sheng_cpufreq_floor_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_clocks_text(char *out, size_t capacity, int clear) __attribute__((weak_import));
+static int unixnu_cpu_floor SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &sheng_cpufreq_floor_control ? unixnu_sleep_int(oidp, req, sheng_cpufreq_floor_control) : ENOTSUP;
+}
+static const char d_cpu_floor[] BDE_DC = "Lowest CPU frequency in MHz held for a measurement (0 governor)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpu_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_cpu_floor, "I", d_cpu_floor);
+static int unixnu_cpu_clocks SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&sheng_cpufreq_clocks_text) return ENOTSUP;
+    char out[256];
+    const int n = sheng_cpufreq_clocks_text(out, sizeof out, req->oldptr != 0);
+    return SYSCTL_OUT(req, out, (size_t)n + 1);
+}
+static const char d_cpu_clocks[] BDE_DC = "Per frequency domain since the last read: mean MHz, busy per mille, mean MHz while busy";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpu_clocks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpu_clocks, "A", d_cpu_clocks);
 extern uint32_t sheng_gpu_held_level __attribute__((weak_import));
 static int unixnu_gpu_level_control(int set, int value) {
     if (!set) return (int)__atomic_load_n(&sheng_gpu_held_level, __ATOMIC_ACQUIRE);
@@ -445,6 +507,35 @@ static int unixnu_gpu_level SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
     return &sheng_gpu_held_level ? unixnu_sleep_int(oidp, req, unixnu_gpu_level_control) : ENOTSUP;
 }
+extern uint32_t sheng_gpu_governor __attribute__((weak_import));
+extern uint64_t sheng_gpu_clock_sum[4] __attribute__((weak_import));
+extern int32_t sheng_gpu_tz[6] __attribute__((weak_import));
+static int unixnu_gpu_governor_control(int set, int value) {
+    if (!set) return (int)__atomic_load_n(&sheng_gpu_governor, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&sheng_gpu_governor, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+static int unixnu_gpu_governor SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &sheng_gpu_governor ? unixnu_sleep_int(oidp, req, unixnu_gpu_governor_control) : ENOTSUP;
+}
+static const char d_gpu_governor[] BDE_DC = "GPU governor: 1 the stock one in the secure world, 0 load rules";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_governor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_governor, "I", d_gpu_governor);
+static int unixnu_gpu_clocks SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&sheng_gpu_clock_sum) return ENOTSUP;
+    uint64_t v[4];
+    char out[192];
+    for (unsigned i = 0; i < 4; i++)
+        v[i] = req->oldptr ? __atomic_exchange_n(&sheng_gpu_clock_sum[i], 0, __ATOMIC_RELAXED) : __atomic_load_n(&sheng_gpu_clock_sum[i], __ATOMIC_RELAXED);
+    const int n = snprintf(out, sizeof out, "mhz=%llu busy_pm=%llu busy_mhz=%llu busy_us=%llu tz=%d,%d,%d,%d,%d,%d", v[0] ? v[1] / v[0] : 0,
+                           v[0] ? v[2] * 1000 / v[0] : 0, v[2] ? v[3] / v[2] : 0, v[2], sheng_gpu_tz[0], sheng_gpu_tz[1], sheng_gpu_tz[2],
+                           sheng_gpu_tz[3], sheng_gpu_tz[4], sheng_gpu_tz[5]);
+    return SYSCTL_OUT(req, out, (size_t)n + 1);
+}
+static const char d_gpu_clocks[] BDE_DC = "GPU since the last read: mean MHz, busy per mille, mean MHz while busy, busy us; stock governor state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_clocks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_clocks, "A", d_gpu_clocks);
 static const char d_gpu_level[] BDE_DC = "GPU level held for a measurement (0 governor, 1 to 8 for 220 to 680 MHz)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_level, "I", d_gpu_level);
 

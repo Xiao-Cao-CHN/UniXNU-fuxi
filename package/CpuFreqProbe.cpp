@@ -77,6 +77,8 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+extern uint32_t sheng_walt_cpu_scale[8] __attribute__((weak_import));                  // osfmk/kern/sched_prim.c
+extern uint32_t sheng_walt_cpu_task_demand(unsigned int cpu) __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
@@ -280,6 +282,7 @@ struct Levels {
 };
 Levels gLevels[3];
 uint32_t gFloorKHz;
+uint64_t gClockSum[3][4];    // since the last read: us, us x MHz, busy us, busy us x MHz
 uint32_t gLastAwdlPanelOff = 0u;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
@@ -517,6 +520,10 @@ void setLevel(unsigned d, unsigned at) {
         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, level);
     w.voted = (int)level;
     w.votedKHz = gLevels[d].khz[at];
+    if (&sheng_walt_cpu_scale)
+        for (unsigned c = 0; c < kCpus; ++c)
+            if (kCpuDomain[c] == (int)d)
+                __atomic_store_n(&sheng_walt_cpu_scale[c], (uint32_t)((uint64_t)fuxi_cpu_capacity[d] * w.votedKHz / gLevels[d].khz[gLevels[d].count - 1]), __ATOMIC_RELAXED);
 }
 
 unsigned findLevelAtForVoted(const Levels &l, int voted) {
@@ -719,7 +726,12 @@ void governorThread(void *, wait_result_t) {
         for (unsigned c = 0; c < kCpus; ++c) {
             const unsigned d = (unsigned)kCpuDomain[c];
             const uint32_t ranKHz = ready[d] ? gLevels[d].khz[cur[d]] : 0u;
-            const uint32_t next = fuxi_walt_next_khz(d, fuxi_walt_demand(&walt[c], cpuBusy[c], ranKHz), cpuBusy[c], framing ? 1 : 0);
+            uint32_t demand = fuxi_walt_demand(&walt[c], cpuBusy[c], ranKHz);
+            if (&sheng_walt_cpu_task_demand && ready[d]) {
+                const uint32_t task = fuxi_walt_task_khz(d, sheng_walt_cpu_task_demand(c), gLevels[d].khz[gLevels[d].count - 1]);
+                if (task > demand) demand = task;
+            }
+            const uint32_t next = fuxi_walt_next_khz(d, demand, cpuBusy[c], framing ? 1 : 0);
             if (next > domainKHz[d]) domainKHz[d] = next;
             fuxi_memlat_add(&memWant, d, (uint32_t)((uint64_t)ranKHz * cpuBusy[c] / 1000u));
         }
@@ -791,6 +803,11 @@ void governorThread(void *, wait_result_t) {
             if (want != cur[d]) {cur[d] = want; setLevel(d, want); ++changes[d];}
             khzNs[d] += (uint64_t)l.khz[cur[d]] / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
+            const uint64_t us = ns / 1000, busyUs = busy[d] * us / 1000;
+            __atomic_fetch_add(&gClockSum[d][0], us, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gClockSum[d][1], us * (l.khz[cur[d]] / 1000), __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gClockSum[d][2], busyUs, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gClockSum[d][3], busyUs * (l.khz[cur[d]] / 1000), __ATOMIC_RELAXED);
             snapshotDomain(d, true, ready[d], (uint32_t)busy[d]);
             rec.vote_mhz[d] = (uint16_t)(l.khz[cur[d]] / 1000);
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
@@ -994,6 +1011,28 @@ extern "C" void fuxi_cpufreq_wake(void) {
 
 extern "C" void sheng_cpufreq_sleep_quiesce(void) {
     quiesceForSleep();
+}
+
+// The lowest frequency of every domain in MHz, held for a measurement (0 none).
+extern "C" int sheng_cpufreq_floor_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)(__atomic_load_n(&gFloorKHz, __ATOMIC_RELAXED) / 1000u);
+    if (value < 0 || value > 4000) return -2;
+    __atomic_store_n(&gFloorKHz, (uint32_t)value * 1000u, __ATOMIC_RELAXED);
+    return 0;
+}
+
+// Per domain since the last read: mean frequency, share of time busy (per mille), mean frequency while busy.
+extern "C" int sheng_cpufreq_clocks_text(char *out, size_t capacity, int clear) {
+    int at = 0;
+    for (unsigned d = 0; d < 3; ++d) {
+        uint64_t v[4];
+        for (unsigned i = 0; i < 4; ++i)
+            v[i] = clear ? __atomic_exchange_n(&gClockSum[d][i], 0, __ATOMIC_RELAXED) : __atomic_load_n(&gClockSum[d][i], __ATOMIC_RELAXED);
+        static const char kFmt[] CF_RO_CONST = "%sd%u mhz=%llu busy_pm=%llu busy_mhz=%llu";
+        at += snprintf(out + at, capacity - (size_t)at, kFmt, d ? " " : "", d, v[0] ? v[1] / v[0] : 0, v[0] ? v[2] * 1000 / v[0] : 0, v[2] ? v[3] / v[2] : 0);
+    }
+    return at;
 }
 
 extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {

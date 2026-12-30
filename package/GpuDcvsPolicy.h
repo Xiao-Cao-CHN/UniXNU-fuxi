@@ -34,7 +34,6 @@ typedef struct {
     unsigned max_level;         /* Software ceiling OPP index [floor..SHENG_GPU_TOP], default SHENG_GPU_TOP (8) */
     uint64_t idle_ns;           /* Quiet span before dropping to floor, default 400 ms */
     bool allow_boost;           /* Enable touch & wake boosts (false in LowPower / PanelOff) */
-    bool cpuss_thermal_cap;     /* Legacy rollback: apply CPUSS thermal_level 1/2 caps (default false) */
     int32_t max_mc;             /* GPU cooldown threshold (millidegrees C), default 95000 (95 C) */
     int32_t hyst_mc;            /* Thermal ramp band below max_mc (millidegrees C), default 5000 (5 C -> 90..95 C) */
     unsigned thermal_floor;     /* Lowest OPP thermal cooldown may drop to [1..floor] */
@@ -55,6 +54,7 @@ typedef struct {
     bool touch_active;
     uint32_t boost_mhz;         /* lowest frequency while a boost holds (msm_devfreq_boost), 0 without one */
     int32_t gpu_mc;
+    unsigned stock_want;        /* level of the stock governor (GpuPowerProbe.cpp GpuTz), 0 without it */
 } ShengGpuDcvsInput;
 
 typedef struct {
@@ -101,7 +101,6 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_make_config(
     cfg.max_level = SHENG_GPU_TOP;
     cfg.idle_ns = (uint64_t)idle_ms * 1000000ull;
     cfg.allow_boost = true;
-    cfg.cpuss_thermal_cap = false;
     cfg.max_mc = (int32_t)max_c * 1000;
     cfg.hyst_mc = (int32_t)hyst_c * 1000;
     cfg.thermal_floor = floor;
@@ -197,20 +196,13 @@ static inline ShengGpuDcvsSpanSample sheng_gpu_dcvs_span_record(
     return out;
 }
 
-static inline void sheng_gpu_dcvs_set_cpuss_thermal_cap(ShengGpuDcvsConfig *cfg, bool enabled)
-{
-    if (!cfg) return;
-    cfg->cpuss_thermal_cap = enabled;
-}
-
-/* Compute runtime effective DCVS config from boot defaults, power mode, panel-off state,
- * and multi-source thermal pressure level (0=Nominal, 1=Moderate, 2=Heavy, 3=Trapping, 4=Sleeping).
- * Always allows thermal cooldown down to L1 (220 MHz / 2.14 GB/s). */
+/* Runtime DCVS config from the boot defaults, the power mode, the panel state and the crystal's temperature tier
+ * (ThermalPolicy.h fuxi_thermal_xo_update). */
 static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config(
     const ShengGpuDcvsConfig *base,
     uint32_t power_mode,
     bool panel_off,
-    uint32_t thermal_level)
+    uint32_t xo_tier)
 {
     ShengGpuDcvsConfig cfg = *base;
     if (cfg.max_level < 1u || cfg.max_level > SHENG_GPU_TOP) cfg.max_level = SHENG_GPU_TOP;
@@ -232,30 +224,9 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config(
         cfg.idle_ns = 80000000ull;
     }
 
-    if (thermal_level >= 1u) {
-        if (thermal_level >= 3u) {
-            cfg.floor = 1u;
-            cfg.active_floor = 1u;
-            if (thermal_level == 3u) {
-                if (cfg.max_level > 2u) cfg.max_level = 2u;
-            } else {
-                cfg.max_level = 1u;
-            }
-            cfg.allow_boost = false;
-        } else if (cfg.cpuss_thermal_cap) {
-            /* Legacy rollback (gpu-dcvs-cpuss-cap=1): clamp GPU max_level on CPUSS Moderate/Heavy.
-             * By default (cpuss_thermal_cap=false), thermal_level <= 2 leaves Adreno 740 governed by
-             * its own GPU-die thermal curve (90.5..94.5 C ramp, >= 95 C cooldown to L1). */
-            if (thermal_level == 1u) {
-                if (cfg.max_level > 6u) cfg.max_level = 6u;
-            } else {
-                cfg.floor = 1u;
-                if (cfg.active_floor > 3u) cfg.active_floor = 3u;
-                if (cfg.max_level > 4u) cfg.max_level = 4u;
-                cfg.allow_boost = false;
-            }
-        }
-    }
+    /* kalama-thermal-overlay.dtsi xo-therm gpu_cdev: from 78 C (hysteresis 8 C) cooling-device = <&msm_gpu 5 THERMAL_NO_LIMIT>,
+     * power level 5 counted from the top: 348 MHz. */
+    if (xo_tier && cfg.max_level > 3u) cfg.max_level = 3u;
 
     if (cfg.floor < 1u) cfg.floor = 1u;
     if (cfg.floor > SHENG_GPU_TOP) cfg.floor = SHENG_GPU_TOP;
@@ -304,7 +275,10 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     ShengGpuDcvsDecision out = {in->cur, 0u, false, false, false};
     const unsigned top = (cfg->max_level >= 1u && cfg->max_level <= SHENG_GPU_TOP) ? cfg->max_level : SHENG_GPU_TOP;
     const unsigned tfloor = (cfg->thermal_floor >= 1u && cfg->thermal_floor <= cfg->floor) ? cfg->thermal_floor : cfg->floor;
-    if (in->sum_busy * 100ull >= in->sum_ns * 85ull || in->run_ns >= 50000000ull) {
+    if (in->stock_want) {
+        out.want = in->stock_want;
+        out.reason = 2u;
+    } else if (in->sum_busy * 100ull >= in->sum_ns * 85ull || in->run_ns >= 50000000ull) {
         out.want = top;
         out.reason = 1u;
     } else if (sheng_gpu_level_for(in->need_mhz * 11ull / 10ull) > in->cur) {
@@ -332,7 +306,9 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
         }
     }
 
-    if (cfg->allow_boost && in->touch_active) {
+    if (in->stock_want) {
+        /* no boosts */
+    } else if (cfg->allow_boost && in->touch_active) {
         out.want = top;
         out.reason = 5u;
     } else if (cfg->allow_boost && in->boost_mhz) {
