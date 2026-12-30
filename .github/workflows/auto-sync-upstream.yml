@@ -41,6 +41,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/UniXNU/unixnu-fuxi.git
           git fetch --no-tags upstream main night/integration
+          base=$(git rev-parse HEAD)
 
           changed=0
           for ref in upstream/main upstream/night/integration; do
@@ -61,6 +62,18 @@ jobs:
           if [ "$changed" = "0" ]; then
             echo "upstream unchanged; nothing to do"
             exit 0
+          fi
+
+          # The GITHUB_TOKEN cannot push changes to .github/workflows (and our
+          # fork's package.yml carries the data_gib/12+512GB customization), so
+          # keep the fork's workflow files exactly as they were before merging.
+          # Upstream's workflow tweaks can be ported by hand if ever needed.
+          git checkout "$base" -- .github/workflows
+          while read -r f; do
+            git cat-file -e "$base:$f" 2>/dev/null || git rm -q "$f"
+          done < <(git ls-files .github/workflows)
+          if ! git diff --cached --quiet; then
+            git commit --amend --no-edit
           fi
 
           # Our device configuration must survive every automatic merge.
