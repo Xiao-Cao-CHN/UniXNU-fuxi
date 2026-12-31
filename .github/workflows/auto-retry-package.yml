@@ -1,5 +1,6 @@
 name: auto-retry-package
 
+# Fork-only: watch and re-dispatch package.yml on branch fairplay-zero-vm (zero-VM FairPlay port).
 # Hosted macOS arm64 runners are often capacity-constrained: a queued run that
 # cannot acquire a runner within 15 minutes is cancelled before it executes any
 # step. This workflow runs on ubuntu-latest (no macOS queue) and keeps
@@ -74,7 +75,7 @@ jobs:
                       time.sleep(30)
                       continue
 
-                  sha = gh("api", f"repos/{REPO}/commits/main", "--jq", ".sha")
+                  sha = gh("api", f"repos/{REPO}/commits/fairplay-zero-vm", "--jq", ".sha")
                   if any(r["head_sha"] == sha and r["conclusion"] == "success" for r in rs):
                       log(f"successful package run already exists for {sha[:8]}; stopping")
                       break
@@ -87,7 +88,7 @@ jobs:
                           break
                       log(f"run {latest['id']} ended {latest['conclusion']} without acquiring a runner (0 steps); re-dispatching")
 
-                  gh("workflow", "run", "package.yml", "-R", REPO, "--ref", "main", *ARGS)
+                  gh("workflow", "run", "package.yml", "-R", REPO, "--ref", "fairplay-zero-vm", *ARGS)
                   log(f"dispatched package for {sha[:8]}")
                   time.sleep(25)
               except Exception as e:
@@ -97,7 +98,7 @@ jobs:
           else:
               log("time budget reached; chaining a fresh auto-retry watcher")
               try:
-                  gh("workflow", "run", "auto-retry-package.yml", "-R", REPO, "--ref", "main")
+                  gh("workflow", "run", "auto-retry-package.yml", "-R", REPO, "--ref", "fairplay-zero-vm")
               except Exception as e:
                   log(f"chain dispatch failed: {e}")
           PY
