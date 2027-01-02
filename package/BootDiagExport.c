@@ -747,6 +747,30 @@ static int unixnu_gpu_level SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
     return &sheng_gpu_held_level ? unixnu_sleep_int(oidp, req, unixnu_gpu_level_control) : ENOTSUP;
 }
+extern uint32_t sheng_gpu_governor __attribute__((weak_import));
+extern volatile uint32_t native_gpu_tz[6] __attribute__((weak_import));
+static int unixnu_gpu_governor_control(int set, int value) {
+    if (!set) return (int)__atomic_load_n(&sheng_gpu_governor, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&sheng_gpu_governor, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+static int unixnu_gpu_governor SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &sheng_gpu_governor ? unixnu_sleep_int(oidp, req, unixnu_gpu_governor_control) : ENOTSUP;
+}
+static const char d_gpu_governor[] BDE_DC = "GPU frequency governor: 1 the secure world's (msm-adreno-tz), 0 the Linux msm driver's";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_governor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_governor, "I", d_gpu_governor);
+static int unixnu_gpu_tz SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&native_gpu_tz) return ENOTSUP;
+    char out[128];
+    const int n = snprintf(out, sizeof out, "ready=%#x version=%u answers=%u last=%d failures=%u max_us=%u", native_gpu_tz[0], native_gpu_tz[1],
+                           native_gpu_tz[2], (int)native_gpu_tz[3], native_gpu_tz[4], native_gpu_tz[5]);
+    return SYSCTL_OUT(req, out, (size_t)n + 1);
+}
+static const char d_gpu_tz[] BDE_DC = "The secure world's GPU governor: state, version, answers and the last one, failures, longest call";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_tz, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_tz, "A", d_gpu_tz);
 extern uint64_t sheng_gpu_clock_sum[4] __attribute__((weak_import));
 extern uint32_t sheng_gpu_deadline_boosts __attribute__((weak_import));
 static int unixnu_gpu_clocks SYSCTL_HANDLER_ARGS {

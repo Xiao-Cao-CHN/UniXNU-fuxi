@@ -33,6 +33,7 @@ extern "C" {
 #include "QcomCs35l41.h"
 #include "AudioFirmware.h"
 #include "QcomFuxiAudioRt.h"
+#include "QcomFuxiSpeakerGraph.h"
 #include "QcomPmicHapticsActuator.h"
 #include "QcomSdx70Baseband.h"
 #include "FuxiAudioCapture.h"
@@ -73,13 +74,18 @@ constexpr uint32_t kChannels = 2u;
 constexpr uint32_t kPeriodFrames = 480u;                  // 10 ms @ 48 kHz
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2u;
 constexpr uint32_t kReadLagFrames = 1440u;                // 30 ms steady read lag behind CoreAudio write frontier
-constexpr uint32_t kSlots = 12u;
+constexpr uint32_t kWidePeriodBytes = kPeriodFrames * QCOM_FUXI_SPEAKER_FRAME_BYTES;
+constexpr uint32_t kSlots = 8u;
 constexpr uint32_t kBufferBytes = 64u * 1024u;
 constexpr uint32_t kInFlight = 6u;
 constexpr uint32_t kKeepMs = 5000u;
 constexpr uint32_t kCapBytes = kPeriodFrames * 2u;
 constexpr uint32_t kCapOffset = 32u * 1024u;
 constexpr uint32_t kCapSlots = 8u;
+constexpr uint32_t kCommandOffset = kCapOffset + kCapSlots * kCapBytes;   // parameter data of graph commands
+static_assert(kSlots * kWidePeriodBytes <= kCapOffset && kInFlight < kSlots && kCommandOffset % 32u == 0u, "audio buffer layout");
+// Playback graphs: the basic one feeds the receiver, and the speaker until the stock speaker graph is loaded.
+enum PlayGraph : uint32_t { kGraphNone, kGraphBasic, kGraphStock };
 const uint32_t kMicUp[2] = {AR_SG_MIC, AR_SG_CAPTURE};
 const uint32_t kMicDown[2] = {AR_SG_CAPTURE, AR_SG_MIC};
 
@@ -159,7 +165,14 @@ struct Audio {
     Region rcvSwitchPin;
     Region resetPins[2];
     uintptr_t ampIrqPins[2];
-    bool protectionTried;
+    bool protectionTried, stockTried, stockReady;
+    PlayGraph graph;
+    QcomFuxiSpeakerGraph stock;
+    uint32_t stockGain;                      // gain at the end of the last period, Q30
+    int32_t stockPregain;                    // what the effect was told last
+    uint32_t pregainToken, volumeLogs, loggedVolume;
+    int16_t mixed[kPeriodFrames * kChannels];
+    int32_t wide[kPeriodFrames * kChannels];
     uint32_t ampErrorLogs;
     GeniI2c bus;
     QcomCs35l41Controller amps;
@@ -185,10 +198,10 @@ struct Audio {
     uint32_t outActiveEpoch;
     uint32_t inActiveEpoch;
     uint32_t pacedStreak;
-    uint64_t outAnchorHost, inAnchorHost, lastWriteDoneHost, pacedMinTicks;
+    uint64_t outAnchorHost, inAnchorHost, lastWriteDoneHost, priorWriteDoneHost, pacedMinTicks;
     uint64_t next, done, first, readPos;
     uint64_t stopAsked;
-    uint32_t inFlight;
+    uint32_t inFlight, outRun;
     uint64_t capNext, capDone, capPos;
     uint32_t capInFlight;
     FuxiCapStream capStream;
@@ -275,6 +288,11 @@ bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
             gAudio.handle = a.handle;
             native_audio_stats[3] = (int32_t)a.handle;
             return true;
+        }
+        if (a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == AR_OP_SET_CFG && gAudio.pregainToken &&
+            a.token == gAudio.pregainToken) {
+            handle(a, rxHost);
+            continue;
         }
         if (a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == opcode) {
             native_audio_stats[1] = (int32_t)a.status;
@@ -375,6 +393,7 @@ void rtWakeLoop(void *) {
 
 void stopInput();
 bool graphs(uint32_t opcode);
+void closeStockGraph();
 bool micBringUp();
 
 int rtPcmQuiesce(void *, bool stopPlay, bool stopCap) {
@@ -386,6 +405,8 @@ int rtPcmQuiesce(void *, bool stopPlay, bool stopCap) {
         if (gAudio.ioa2) __atomic_store_n(&gAudio.ioa2->active_route, NATIVE_IOA2_ROUTE_NONE, __ATOMIC_RELEASE);
         native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
     }
+    // The voice graph opens the same device subgraph.
+    if (stopPlay) closeStockGraph();
     if (stopCap && gAudio.capturing) stopInput();
     return 0;
 }
@@ -546,6 +567,9 @@ void readAmpStatus() {
     }
     native_audio_stats[7] = locked;
     native_audio_stats[8] = errors;
+    IOLog("[fuxi-audio] amps pll-lock=0x%x errors=0x%x status1=0x%x/0x%x status3=0x%x/0x%x bus=%s\n", (unsigned)locked, (unsigned)errors,
+          native_audio_amps[0][2], native_audio_amps[1][2], native_audio_amps[0][3], native_audio_amps[1][3],
+          gAudio.amps.dai_mode == QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K ? "tdm" : "i2s");
 }
 
 // The amplifiers' interrupt lines are level signals: a latched error keeps the output in safe mode until it is released.
@@ -625,7 +649,14 @@ bool dspReady() {
     return false;
 }
 
-bool openGraphs() {
+bool mapBuffer() {
+    uint8_t b[GPR_MAX_PACKET];
+    if (command(ar_map(b, sizeof b, kPort, ++gAudio.token, gAudio.dspAddr, kBufferBytes), b, AR_OP_MEM_MAP)) return true;
+    fail(53);
+    return false;
+}
+
+bool openBasicGraph() {
     uint8_t b[GPR_MAX_PACKET];
     const ArFormat f = {kRate, 16, kChannels};
     if (!command(ar_open_speaker_device(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN)) { fail(54); return false; }
@@ -633,17 +664,116 @@ bool openGraphs() {
     if (!command(ar_open_playback_stream(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN)) { fail(56); return false; }
     if (!command(ar_config_playback_stream(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) { fail(57); return false; }
     if (!command(ar_config_playback_shmem(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) { fail(58); return false; }
-    if (!command(ar_map(b, sizeof b, kPort, ++gAudio.token, gAudio.dspAddr, kBufferBytes), b, AR_OP_MEM_MAP)) { fail(53); return false; }
+    gAudio.graph = kGraphBasic;
     return true;
 }
 
 bool graphs(uint32_t opcode) {
     uint8_t b[GPR_MAX_PACKET];
-    const uint32_t first = opcode == AR_OP_GRAPH_STOP ? AR_SG_PLAY : AR_SG_SPEAKER;
+    if (gAudio.graph == kGraphStock)
+        return command(ar_graph_command_list(b, sizeof b, kPort, ++gAudio.token, opcode, gAudio.stock.subgraphs,
+                                             gAudio.stock.subgraph_count), b, opcode);
+    const uint32_t first = opcode == AR_OP_GRAPH_STOP || opcode == AR_OP_GRAPH_CLOSE ? AR_SG_PLAY : AR_SG_SPEAKER;
     const uint32_t second = first == AR_SG_PLAY ? AR_SG_SPEAKER : AR_SG_PLAY;
     const bool a = command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, opcode, first), b, opcode);
     const bool c = command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, opcode, second), b, opcode);
     return a && c;
+}
+
+uint32_t speakerVolume() {
+    return gAudio.ioa2 ? __atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED) : 100u;
+}
+
+// The effect compensates for the volume the samples already carry; the stock system reports it with every volume change.
+bool sendPregain(int32_t pregain) {
+    uint8_t b[GPR_MAX_PACKET];
+    const uint32_t token = ++gAudio.token;
+    if (!sendPkt(b, ar_set_word(b, sizeof b, kPort, token, gAudio.stock.effect, QCOM_FUXI_PID_EFFECT_PREGAIN, (uint32_t)pregain)))
+        return false;
+    gAudio.pregainToken = token;
+    gAudio.stockPregain = pregain;
+    return true;
+}
+
+// The DSP writes a status into the header of every parameter it was given.
+void logRefusedParameters(uint32_t bytes) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(gAudio.bufferVa) + kCommandOffset;
+    for (uint32_t o = 0, logs = 0; o + 16u <= bytes && logs < 8u; o += 16u + ((rd32(at, o + 8u) + 7u) & ~7u)) {
+        if (!rd32(at, o + 12u)) continue;
+        ++logs;
+        IOLog("[fuxi-audio] stock speaker graph module=0x%x parameter=0x%x status=%u\n", rd32(at, o), rd32(at, o + 4u), rd32(at, o + 12u));
+    }
+}
+
+bool openStockGraph() {
+    const uint64_t start = nowMs();
+    QcomFuxiSpeakerStep s = {};
+    uint32_t i = 0;
+    int32_t calibration = 0;
+    for (; i < gAudio.stock.step_count; ++i) {
+        uint8_t b[GPR_MAX_PACKET];
+        if (!qcom_fuxi_speaker_graph_step(&gAudio.stock, i, &s)) break;
+        copyToDevice(gAudio.bufferVa + kCommandOffset, s.payload, s.bytes);
+        cacheClean(gAudio.bufferVa + kCommandOffset, s.bytes);
+        if (command(ar_command_mapped(b, sizeof b, kPort, ++gAudio.token, s.opcode, s.port, gAudio.dspAddr + kCommandOffset, gAudio.handle,
+                                      s.bytes), b, s.opcode)) continue;
+        // The stock client accepts "unsupported" (3) and "not existing" (19) for the calibration of a whole graph.
+        const int32_t status = native_audio_stats[1];
+        logRefusedParameters(s.bytes);
+        if (s.kind != QCOM_FUXI_STEP_CALIBRATION || (status != 3 && status != 19)) break;
+        calibration = status;
+    }
+    const bool ok = i == gAudio.stock.step_count;
+    const int32_t status = ok ? 0 : native_audio_stats[1];
+    IOLog("[fuxi-audio] stock speaker graph open=%d step=%u/%u kind=%u port=0x%x status=%d calibration=%d ms=%llu\n", ok ? 1 : 0, i,
+          gAudio.stock.step_count, s.kind, s.port, status, calibration, (unsigned long long)(nowMs() - start));
+    if (i) gAudio.graph = kGraphStock;   // what was opened has to be closed
+    if (ok) gAudio.stockPregain = 0;     // the effect step sets 0
+    return ok;
+}
+
+void closeStockGraph() {
+    if (gAudio.graph != kGraphStock) return;
+    graphs(AR_OP_GRAPH_CLOSE);
+    gAudio.graph = kGraphNone;
+}
+
+// Opens the route's playback graph in place of the other one and gives the amplifiers its bus format. Playback is stopped.
+bool selectGraph(uint32_t route) {
+    if (route == NATIVE_IOA2_ROUTE_SPEAKER && gAudio.stockReady && gAudio.graph != kGraphStock) {
+        if (gAudio.graph == kGraphBasic) { graphs(AR_OP_GRAPH_CLOSE); gAudio.graph = kGraphNone; }
+        if (!openStockGraph()) { gAudio.stockReady = false; closeStockGraph(); }
+    } else if (route != NATIVE_IOA2_ROUTE_SPEAKER) {
+        closeStockGraph();
+    }
+    if (gAudio.graph == kGraphNone && !openBasicGraph()) return false;
+    return qcom_cs35l41_set_dai_mode(&gAudio.amps, gAudio.graph == kGraphStock ? QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K
+                                                                               : QCOM_CS35L41_DAI_I2S_16BIT_48K) == 0;
+}
+
+// Loads the stock speaker graph once its volume is mounted and opens it ahead of the first playback.
+void loadStockGraph() {
+    if (gAudio.stockTried || gAudio.running || gAudio.capturing || gAudio.amps.route != QCOM_CS35L41_ROUTE_OFF ||
+        qcom_fuxi_audio_get_voice_phase(&gAudio.rt) != VOICE_PHASE_IDLE) return;
+    QcomCs35l41Blob file;
+    const int error = fuxi_speaker_graph_load(&file);
+    if (error == EAGAIN) return;
+    gAudio.stockTried = true;
+    gAudio.stockReady = !error && qcom_fuxi_speaker_graph_parse(&gAudio.stock, file.data, file.size) &&
+                        gAudio.stock.largest_payload <= kBufferBytes - kCommandOffset;
+    if (!gAudio.stockReady) {
+        IOLog("[fuxi-audio] stock speaker graph file error=%d bytes=%u\n", error, file.size);
+        return;
+    }
+    (void)selectGraph(NATIVE_IOA2_ROUTE_SPEAKER);
+}
+
+void logSpeakerVolume() {
+    const uint32_t v = speakerVolume();
+    if (gAudio.graph != kGraphStock || gAudio.loggedVolume == v + 1u || gAudio.volumeLogs >= 64u) return;
+    ++gAudio.volumeLogs;
+    gAudio.loggedVolume = v + 1u;
+    IOLog("[fuxi-audio] speaker volume=%u gain=0x%x pregain=%d\n", v, qcom_fuxi_speaker_graph_gain(&gAudio.stock, v), gAudio.stockPregain);
 }
 
 uint64_t framesSinceAnchor(uint64_t anchor, uint64_t now) {
@@ -662,19 +792,26 @@ void resetOutputSync(bool alreadyRunning) {
         : 0ULL;
     gAudio.outAnchorHost = anchor ? anchor : mach_absolute_time();
     gAudio.readPos = 0;
-    gAudio.lastWriteDoneHost = 0;
+    gAudio.lastWriteDoneHost = gAudio.priorWriteDoneHost = 0;
     gAudio.pacedStreak = alreadyRunning ? 2u : 0u;
     gAudio.dmaLatched = false;
     gAudio.fadeInPending = true;
     gAudio.fadeOutPending = false;
 }
 
+// Names the buffer and the run it belongs to: a stopped graph returns its buffers late.
+uint32_t writeToken(uint64_t n) { return gAudio.outRun << 20 | (uint32_t)(n & 0xfffffu); }
+
 bool submit(uint64_t n, bool silence, bool fadeIn, bool fadeOut) {
     uint8_t b[GPR_MAX_PACKET];
     const uint32_t slot = (uint32_t)(n % kSlots);
-    volatile uint8_t *dst = gAudio.bufferVa + slot * kPeriodBytes;
-    int16_t period[kPeriodFrames * kChannels];
-    memset(period, 0, sizeof period);
+    const bool stock = gAudio.graph == kGraphStock;
+    const uint32_t bytes = stock ? kWidePeriodBytes : kPeriodBytes;
+    const uint32_t offset = slot * bytes;
+    int16_t *period = gAudio.mixed;
+    memset(period, 0, sizeof gAudio.mixed);
+    // The stock graph takes the volume with the 24-bit conversion below.
+    const uint32_t stockGain = stock ? qcom_fuxi_speaker_graph_gain(&gAudio.stock, speakerVolume()) : 0u;
 
     const bool voiceIdle = qcom_fuxi_audio_get_voice_phase(&gAudio.rt) == VOICE_PHASE_IDLE;
     if (!silence || !voiceIdle) {
@@ -688,18 +825,18 @@ bool submit(uint64_t n, bool silence, bool fadeIn, bool fadeOut) {
                                 ? __atomic_load_n(&gAudio.ioa2->receiver_volume, __ATOMIC_RELAXED)
                                 : __atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED))
                              : 0u;
-        const uint32_t volQ15 = gAudio.ioa2 ? native_ioa2_volume_q15(vol) : 0u;
+        const uint32_t volQ15 = !gAudio.ioa2 ? 0u : stock ? 32768u : native_ioa2_volume_q15(vol);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         qcom_fuxi_audio_render_period(&gAudio.rt, ring, ringCh, NATIVE_IOA2_RING_FRAMES,
                                       gAudio.readPos, volQ15, period, kPeriodFrames);
         if (!silence && voiceIdle) {
-            if (fadeIn) {
+            if (fadeIn && !stock) {
                 for (uint32_t i = 0; i < kPeriodFrames; ++i) {
                     const int32_t num = static_cast<int32_t>(i);
                     period[2u * i] = static_cast<int16_t>((static_cast<int32_t>(period[2u * i]) * num) / static_cast<int32_t>(kPeriodFrames));
                     period[2u * i + 1u] = static_cast<int16_t>((static_cast<int32_t>(period[2u * i + 1u]) * num) / static_cast<int32_t>(kPeriodFrames));
                 }
-            } else if (fadeOut) {
+            } else if (fadeOut && !stock) {
                 for (uint32_t i = 0; i < kPeriodFrames; ++i) {
                     const int32_t rem = static_cast<int32_t>(kPeriodFrames - 1u - i);
                     period[2u * i] = static_cast<int16_t>((static_cast<int32_t>(period[2u * i]) * rem) / static_cast<int32_t>(kPeriodFrames));
@@ -718,9 +855,18 @@ bool submit(uint64_t n, bool silence, bool fadeIn, bool fadeOut) {
         }
     }
 
-    copyToDevice(dst, period, kPeriodBytes);
-    cacheClean(const_cast<const uint8_t *>(gAudio.bufferVa + slot * kPeriodBytes), kPeriodBytes);
-    if (!sendPkt(b, ar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes)))
+    if (stock) {
+        const uint32_t from = !voiceIdle ? QCOM_FUXI_SPEAKER_UNITY : fadeIn ? 0u : gAudio.stockGain;
+        const uint32_t to = !voiceIdle ? QCOM_FUXI_SPEAKER_UNITY : fadeOut ? 0u : stockGain;
+        qcom_fuxi_speaker_graph_render(period, gAudio.wide, kPeriodFrames, from, to);
+        gAudio.stockGain = to;
+        const int32_t pregain = qcom_fuxi_speaker_graph_pregain(&gAudio.stock, speakerVolume());
+        if (pregain != gAudio.stockPregain) (void)sendPregain(pregain);
+    }
+    copyToDevice(gAudio.bufferVa + offset, stock ? static_cast<const void *>(gAudio.wide) : period, bytes);
+    cacheClean(gAudio.bufferVa + offset, bytes);
+    if (!sendPkt(b, ar_write(b, sizeof b, kPort, writeToken(n), stock ? gAudio.stock.endpoint : AR_IID_PLAY_SHMEM, gAudio.dspAddr + offset,
+                             gAudio.handle, bytes)))
         return false;
     native_audio_stats[4] = native_audio_stats[4] + 1;
     gAudio.inFlight++;
@@ -776,7 +922,10 @@ void pumpOutput(bool wantAudio) {
     }
 }
 
+void stopOutput();
 void startOutput(uint32_t route) {
+    if (gAudio.running && route != gAudio.activeRoute &&
+        (gAudio.graph == kGraphStock) != (route == NATIVE_IOA2_ROUTE_SPEAKER && gAudio.stockReady)) stopOutput();
     if (gAudio.running) {
         if (route != gAudio.activeRoute) {
             gAudio.activeRoute = route;
@@ -789,7 +938,16 @@ void startOutput(uint32_t route) {
         return;
     }
     gAudio.activeRoute = route;
-    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) return;
+    if (!selectGraph(route)) return;
+    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {
+        if (gAudio.graph != kGraphStock) return;
+        IOLog("[fuxi-audio] stock speaker graph start status=%d\n", native_audio_stats[1]);
+        gAudio.stockReady = false;
+        closeStockGraph();
+        if (!selectGraph(route) || !graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) return;
+    }
+    gAudio.outRun = (gAudio.outRun + 1u) & 0xfffu;
+    gAudio.stockGain = 0;
     gAudio.next = gAudio.done = gAudio.first = 0;
     gAudio.inFlight = 0;
     gAudio.statusRead = false;
@@ -800,12 +958,14 @@ void startOutput(uint32_t route) {
     // The queued periods are silent and the bus is clocked: now the amplifiers can start.
     (void)qcom_cs35l41_set_route(&gAudio.amps,
         route == NATIVE_IOA2_ROUTE_RECEIVER ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET : QCOM_CS35L41_ROUTE_SPEAKER_STEREO);
+    logSpeakerVolume();
     native_audio_stats[14] = native_audio_stats[14] + 1;
 }
 
 void stopOutput() {
     if (!gAudio.running) return;
     gAudio.running = false;
+    logSpeakerVolume();
     logProtection();
     (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
     graphs(AR_OP_GRAPH_STOP);
@@ -918,15 +1078,14 @@ void captured(const ArAnswer &a, uint64_t rxHost) {
 void handle(const ArAnswer &a, uint64_t rxHost) {
     if (a.opcode == AR_OP_WRITE_DONE) {
         native_audio_stats[5] = native_audio_stats[5] + 1;
+        if (a.token >> 20 != gAudio.outRun) return;
         if (a.status) native_audio_stats[1] = (int32_t)a.status;
         if (gAudio.inFlight) gAudio.inFlight--;
         gAudio.done++;
-        if (gAudio.lastWriteDoneHost != 0 && rxHost >= gAudio.lastWriteDoneHost &&
-            (rxHost - gAudio.lastWriteDoneHost) >= gAudio.pacedMinTicks) {
-            if (gAudio.pacedStreak < 8u) gAudio.pacedStreak++;
-        } else if (gAudio.lastWriteDoneHost != 0) {
-            gAudio.pacedStreak = 0;
-        }
+        // A started graph first takes several buffers at once, then two per 20 ms, either evenly spaced or as a pair.
+        if (gAudio.priorWriteDoneHost != 0)
+            gAudio.pacedStreak = rxHost >= gAudio.priorWriteDoneHost + 2u * gAudio.pacedMinTicks ? 2u : 0u;
+        gAudio.priorWriteDoneHost = gAudio.lastWriteDoneHost;
         gAudio.lastWriteDoneHost = rxHost;
         if (gAudio.running) {
             pumpOutput(gAudio.wantOutput);
@@ -934,6 +1093,7 @@ void handle(const ArAnswer &a, uint64_t rxHost) {
     } else if (a.opcode == AR_OP_READ_DONE) {
         captured(a, rxHost);
     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
+        if (gAudio.pregainToken && a.token == gAudio.pregainToken) IOLog("[fuxi-audio] speaker pre-gain status=%u\n", a.status);
         native_audio_stats[1] = (int32_t)a.status;
     }
 }
@@ -1353,6 +1513,7 @@ void serve() {
             native_ioa2_audio_tick();
             serviceAmpErrors();
             loadProtection();
+            loadStockGraph();
         }
         ArAnswer a;
         uint64_t rxHost = 0;
@@ -1390,10 +1551,11 @@ void audioThread(void *, wait_result_t) {
     stage(51);
     if (!dspReady()) return;
     stage(52);
-    if (!openGraphs()) return;
+    if (!mapBuffer() || !openBasicGraph()) return;
     stage(56);
     if (gAudio.mode & 4) micBringUp();
     loadProtection();
+    loadStockGraph();
     if (!publishPureKernelAudio()) { fail(58); return; }
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     native_audio_stats[15] = (int32_t)(nowMs() - start);

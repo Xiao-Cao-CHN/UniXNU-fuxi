@@ -111,6 +111,11 @@ int fuxi_audio_firmware_load(QcomCs35l41Protection *p, int *calibration)
         fuxi_audio_firmware_release(p);
         return error;
     }
+    /* Without a parameter set the firmware keeps the one it holds, as with the stock driver. */
+    (void)read_file("T-music.txt", &p->use_case[QCOM_CS35L41_USE_MUSIC][QCOM_CS35L41_AMP_TOP]);
+    (void)read_file("B-music.txt", &p->use_case[QCOM_CS35L41_USE_MUSIC][QCOM_CS35L41_AMP_BOTTOM]);
+    (void)read_file("T-handfree.txt", &p->use_case[QCOM_CS35L41_USE_HANDFREE][QCOM_CS35L41_AMP_TOP]);
+    (void)read_file("B-handfree.txt", &p->use_case[QCOM_CS35L41_USE_HANDFREE][QCOM_CS35L41_AMP_BOTTOM]);
     *calibration = read_calibration(p->cal_r);
     return 0;
 }
@@ -125,5 +130,14 @@ static void release(QcomCs35l41Blob *blob)
 void fuxi_audio_firmware_release(QcomCs35l41Protection *p)
 {
     release(&p->firmware);
-    for (unsigned i = 0; i < QCOM_CS35L41_AMP_COUNT; ++i) release(&p->tuning[i]);
+    for (unsigned i = 0; i < QCOM_CS35L41_AMP_COUNT; ++i) {
+        release(&p->tuning[i]);
+        for (unsigned u = 0; u < QCOM_CS35L41_USE_COUNT; ++u) release(&p->use_case[u][i]);
+    }
+}
+
+int fuxi_speaker_graph_load(QcomCs35l41Blob *graph)
+{
+    bzero(graph, sizeof *graph);
+    return native_gpu_addon_stage < 1 ? EAGAIN : read_file("speaker.graph", graph);
 }

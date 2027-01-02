@@ -491,6 +491,8 @@ def main():
                         extra=['-I', cs35_dir / 'include'], is_cpp=False)
     compile_from_record(c_rec, cs35_dir / 'src/QcomCs35l41Dsp.c', ioa2_out / 'QcomCs35l41Dsp.o',
                         extra=['-I', cs35_dir / 'include'], is_cpp=False)
+    compile_from_record(c_rec, cs35_dir / 'src/QcomFuxiSpeakerGraph.c', ioa2_out / 'QcomFuxiSpeakerGraph.o',
+                        extra=['-I', cs35_dir / 'include'], is_cpp=False)
     # vnode and vfs calls
     compile_from_record(bsd_rec, pkg / 'AudioFirmware.c', ioa2_out / 'AudioFirmware.o',
                         extra=['-I', pkg, '-I', cs35_dir / 'include', '-Wno-error'], is_cpp=False)
@@ -506,6 +508,7 @@ def main():
         ioa2_out / 'IOAudio2Bindings.o',
         ioa2_out / 'QcomCs35l41.o',
         ioa2_out / 'QcomCs35l41Dsp.o',
+        ioa2_out / 'QcomFuxiSpeakerGraph.o',
         ioa2_out / 'AudioFirmware.o',
         ioa2_out / 'Ext4File.o',
         ioa2_out / 'QcomFuxiAudioRt.o',

@@ -181,6 +181,9 @@ def main() -> None:
                         merge(data_mount, 'mobile', 'com.apple.migration', dict(
                             LastSystemVersion=build,
                             DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion=build)))
+                    # The speaker graph on the audio DSP does the output processing for this device; iOS sends the plain mix and
+                    # passes the volume to the driver.
+                    merge(data_mount, 'mobile', 'com.apple.audio.virtualaudio', dict(DisableOutputProcessing=True))
                     for home in ('root', 'mobile'):
                         for name in ('backboardd', '.GlobalPreferences'):
                             merge(data_mount, home, name, dict(

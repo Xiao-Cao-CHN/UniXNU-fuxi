@@ -69,11 +69,20 @@ uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, 
 uint32_t ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
 /* opcode: AR_OP_GRAPH_PREPARE, _START, _STOP or _CLOSE for the one subgraph sg. */
 uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg);
+/* The same for several subgraphs of one graph, sink first. */
+uint32_t ar_graph_command_list(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, const uint32_t *sgs,
+                               uint32_t count);
+/* A command for destination port dst whose parameter data the DSP reads from a mapped region (32-byte aligned address). */
+uint32_t ar_command_mapped(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t dst, uint64_t address,
+                           uint32_t handle, uint32_t bytes);
+/* One 32-bit parameter of module iid. */
+uint32_t ar_set_word(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t iid, uint32_t id, uint32_t value);
 /* Maps one physically contiguous region (rounded up to 4 KiB) for the DSP; the answer is AR_OP_MEM_MAP_DONE with the handle. */
 uint32_t ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t bytes);
 uint32_t ar_unmap(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t handle);
-/* One buffer for the playback shared memory endpoint; the answer is AR_OP_WRITE_DONE with the same token. */
-uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
+/* One buffer for the playback shared memory endpoint iid; the answer is AR_OP_WRITE_DONE with the same token. */
+uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t iid, uint64_t address, uint32_t handle,
+                  uint32_t bytes);
 /* One empty buffer for the capture shared memory endpoint; the answer is AR_OP_READ_DONE. */
 uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
 

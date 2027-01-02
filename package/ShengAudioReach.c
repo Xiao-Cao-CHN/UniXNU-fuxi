@@ -256,12 +256,42 @@ uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port
 
 uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg)
 {
+    return ar_graph_command_list(out, capacity, port, token, opcode, &sg, 1);
+}
+
+uint32_t ar_graph_command_list(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, const uint32_t *sgs,
+                               uint32_t count)
+{
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, opcode);
     const uint32_t cmd = cmd_payload_start(&w);
     const uint32_t at = param_begin(&w, AR_APM_IID, PARAM_SG_LIST);
-    put32(&w, 1); put32(&w, sg);
-    param_end(&w, at);
+    put32(&w, count);
+    for (uint32_t i = 0; i < count; ++i) put32(&w, sgs[i]);
+    set32(&w, at + 8, w.n - at - PARAM_HEADER);
+    pad_to(&w, at + align8(w.n - at));
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_command_mapped(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t dst, uint64_t address,
+                           uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, dst, token, opcode);
+    put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32)); put32(&w, handle); put32(&w, bytes);
+    return finish(&w);
+}
+
+uint32_t ar_set_word(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t iid, uint32_t id, uint32_t value)
+{
+    W w;
+    begin(&w, out, capacity, port, iid, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, iid, id);
+    put32(&w, value);
+    set32(&w, at + 8, w.n - at - PARAM_HEADER);
+    pad_to(&w, at + align8(w.n - at));
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -286,10 +316,11 @@ uint32_t ar_unmap(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token
     return finish(&w);
 }
 
-uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t iid, uint64_t address, uint32_t handle,
+                  uint32_t bytes)
 {
     W w;
-    begin(&w, out, capacity, port, AR_IID_PLAY_SHMEM, token, AR_OP_WRITE);
+    begin(&w, out, capacity, port, iid, token, AR_OP_WRITE);
     put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32)); put32(&w, handle); put32(&w, bytes);
     put32(&w, 0); put32(&w, 0); put32(&w, 0);                      /* no time stamp, no flags */
     put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);         /* no metadata */
