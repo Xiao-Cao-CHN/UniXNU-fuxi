@@ -26,7 +26,7 @@ constexpr uint64_t kCmdDbSize = 0x20000ull;
 constexpr uint32_t kRscTcsOffset = 0xd00u;
 constexpr unsigned kOwnedTcs = 2u;       // Shared under AppsSmmuLock with CpuFreq/Audio/SDX70
 // RPMH_REGULATOR_LEVEL_*
-constexpr uint32_t kLevelRetention = 16u, kLevelLowSvs = 64u, kLevelSvs = 128u, kLevelSvsL1 = 192u, kLevelNominal = 256u;
+constexpr uint32_t kLevelRetention = 16u, kLevelMinSvs = 48u, kLevelLowSvs = 64u, kLevelSvs = 128u, kLevelSvsL1 = 192u, kLevelNominal = 256u;
 
 struct MmWindow {
     IOMemoryMap *map;
@@ -44,6 +44,7 @@ struct MmRailsCtx {
     QcomRpmhResource mmcx, mxc;
     uint32_t idleLevel;          // what the display alone asked of mmcx.lvl last, 0 before
     bool initialized;
+    bool cameraTop;              // cam_cc_titan_top_gdsc is on: the camera driver turns it on once and leaves it on
     FuxiMmRailState state;
 } gMm;
 
@@ -218,12 +219,14 @@ uint32_t displayLevel() {
     const uint32_t pll = c.vcoKhz <= 615000 ? kLevelLowSvs : c.vcoKhz <= 1100000 ? kLevelSvs : c.vcoKhz <= 1600000 ? kLevelSvsL1 : kLevelNominal;
     return core > pll ? core : pll;
 }
-// Without a camera or video client: mmcx.lvl for the display, mxc.lvl, which it does not use, at its lowest level; mmcx.lvl first, as a
-// rail goes down before the one that feeds it. On: both back up.
+// Without a camera or video client: mmcx.lvl for the display; mxc.lvl, which it does not use, at its lowest level, or at the one
+// that the camera's top power domain needs while it is on (parent-supply VDD_MM_MXC_VOTER_LEVEL, kalama.dtsi and
+// kalama-regulators.dtsi: below it the domain loses its state). mmcx.lvl first, as a rail goes down before the one that feeds it.
+// On: both back up.
 bool voteIdleLocked(bool idle) {
     const uint32_t level = idle ? displayLevel() : kLevelNominal;
     uint32_t mmcx = 0, mxc = 0;
-    if (qcom_rpmh_level_index(&gMm.mmcx, level, &mmcx) || qcom_rpmh_level_index(&gMm.mxc, idle ? kLevelRetention : kLevelNominal, &mxc)) return false;
+    if (qcom_rpmh_level_index(&gMm.mmcx, level, &mmcx) || qcom_rpmh_level_index(&gMm.mxc, !idle ? kLevelNominal : gMm.cameraTop ? kLevelMinSvs : kLevelRetention, &mxc)) return false;
     const bool ok = idle ? sendActiveOneLocked(gMm.mmcxAddr, mmcx) && sendActiveOneLocked(gMm.mxcAddr, mxc)
                          : sendActiveOneLocked(gMm.mxcAddr, mxc) && sendActiveOneLocked(gMm.mmcxAddr, mmcx);
     gMm.idleLevel = idle && ok ? level : 0;
@@ -231,6 +234,146 @@ bool voteIdleLocked(bool idle) {
 }
 uint32_t gIdleRails;    // kern.unixnu_mm_idle
 } // namespace
+
+// clk_alpha_pll_lucid_evo_ops.set_rate (clk-alpha-pll.c __alpha_pll_trion_set_rate) for disp_cc_pll0, whose third is the core clock
+// (dispcc-kalama.c ftbl_disp_cc_mdss_mdp_clk_src). The clock runs on while the PLL slews to the new rate.
+extern "C" int fuxi_mm_display_clock(uint32_t mhz) {
+    if (mhz != 375 && mhz != 514) return -EINVAL;
+    AppsSmmuLock guard;
+    if (!guard.ready() || gIdleRails || !ensureResourcesLocked()) return -EBUSY;
+    // The voltage first: rate_max of 514 MHz is VDD_NOMINAL. mmcx.lvl is fed by mxc.lvl.
+    if (!sendActiveOneLocked(gMm.mxcAddr, gMm.mxcNom) || !sendActiveOneLocked(gMm.mmcxAddr, gMm.mmcxNom)) return -EIO;
+    DisplayClock before = {};
+    if (!readDisplayClock(before) || (before.cfg & 0x71f) != 0x105) return -ENODEV;   // PLL0 divided by 3
+    MmWindow cc = {};
+    if (!mapWindow(cc, 0xaf00000ull, 0xa000)) return -ENOMEM;
+    constexpr uint32_t kMode = 0x0, kL = 0x10, kAlpha = 0x14, kLatch = 1u << 14, kAck = 1u << 13, kLock = 1u << 31;
+    int error = 0;
+    if (!(rd32(cc, kMode) & kLock)) {
+        error = -EIO;
+    } else {
+        const uint32_t vcoKhz = mhz * 3000u, l = vcoKhz / 19200u;
+        const uint32_t alpha = (uint32_t)(((uint64_t)(vcoKhz - l * 19200u) << 16) / 19200u);
+        wr32(cc, kL, (rd32(cc, kL) & 0xffff0000u) | l);
+        wr32(cc, kAlpha, alpha);
+        wr32(cc, kMode, rd32(cc, kMode) | kLatch);
+        IODelay(1);
+        if (!(rd32(cc, kMode) & kAck)) error = -EIO;
+        wr32(cc, kMode, rd32(cc, kMode) & ~kLatch);
+        unsigned tries = 100;
+        while (!(rd32(cc, kMode) & kLock) && tries--) IODelay(1);
+        if (!(rd32(cc, kMode) & kLock)) error = -ETIMEDOUT;
+        IODelay(100);
+    }
+    unmapWindow(cc);
+    DisplayClock after = {};
+    (void)readDisplayClock(after);
+    IOLog("mm_rails: display clock %u -> %u kHz, error %d\n", before.khz, after.khz, error);
+    return error;
+}
+
+// The display while the system sleeps, panel dark and nothing fetched: the order of sde_power_resource_enable(false), core clock, bus
+// votes, rail. MDSS keeps its power domain and so its registers, and the command mode panel needs no clock.
+// Core clock: clk-rcg2.c clk_rcg2_disable parks an enable_safe_config source on the 19.2 MHz crystal, clk_rcg2_enable moves it back.
+// PLL: clk-alpha-pll.c alpha_pll_lucid_evo_disable and alpha_pll_lucid_evo_enable. PLL0 feeds the core clock alone.
+namespace {
+constexpr uint32_t kMdpCmd = 0x80d8, kMdpCfg = 0x80dc, kPllMode = 0x0, kPllOpmode = 0x4, kPllUser = 0x18;
+constexpr uint32_t kCmdUpdate = 1u << 0, kCmdRootEn = 1u << 1, kCmdRootOff = 1u << 31;
+constexpr uint32_t kCfgFields = 0x371f;              // mode, source, divider; the hardware control bit stays
+constexpr uint32_t kCfgCxo = 1;                      // F(19200000, P_BI_TCXO, 1, 0, 0)
+constexpr uint32_t kPllOutCtrl = 1u << 0, kPllResetN = 1u << 2, kPllLock = 1u << 31, kPllOutputs = 7, kPllFsmVote = 1u << 25;
+uint32_t gDisplayCfg;                                // the core clock's source and divider while parked, 0 otherwise
+bool gDisplayPll;                                    // PLL0 is in standby
+
+bool configureCoreClock(const MmWindow &cc, uint32_t cfg) {
+    auto poll = [&](uint32_t bit) {
+        for (unsigned us = 0; us < 500; ++us) {if (!(rd32(cc, kMdpCmd) & bit)) return true; IODelay(1);}
+        return false;
+    };
+    wr32(cc, kMdpCmd, rd32(cc, kMdpCmd) | kCmdRootEn);
+    bool ok = poll(kCmdRootOff);
+    if (ok) {
+        wr32(cc, kMdpCfg, (rd32(cc, kMdpCfg) & ~kCfgFields) | cfg);
+        wr32(cc, kMdpCmd, rd32(cc, kMdpCmd) | kCmdUpdate);
+        ok = poll(kCmdUpdate);
+    }
+    wr32(cc, kMdpCmd, rd32(cc, kMdpCmd) & ~kCmdRootEn);
+    return ok;
+}
+
+int parkDisplayClock() {
+    MmWindow cc = {};
+    if (!mapWindow(cc, 0xaf00000ull, 0xa000)) return -ENOMEM;
+    const uint32_t cfg = rd32(cc, kMdpCfg) & kCfgFields;
+    int error = (cfg >> 8 & 7) == 1 ? 0 : -ENODEV;   // P_DISP_CC_PLL0_OUT_MAIN
+    if (!error && !configureCoreClock(cc, kCfgCxo)) error = -EBUSY;
+    if (!error) {
+        gDisplayCfg = cfg;
+        const uint32_t user = rd32(cc, kPllUser);
+        if (!(user & kPllFsmVote)) {
+            wr32(cc, kPllMode, rd32(cc, kPllMode) & ~kPllOutCtrl);
+            wr32(cc, kPllUser, user & ~kPllOutputs);
+            wr32(cc, kPllOpmode, 0);
+            gDisplayPll = true;
+        }
+    }
+    unmapWindow(cc);
+    return error;
+}
+
+int restoreDisplayClock() {
+    if (!gDisplayCfg) return 0;
+    MmWindow cc = {};
+    if (!mapWindow(cc, 0xaf00000ull, 0xa000)) return -ENOMEM;
+    int error = 0;
+    if (gDisplayPll) {
+        wr32(cc, kPllMode, rd32(cc, kPllMode) | kPllResetN);
+        wr32(cc, kPllOpmode, 1);
+        for (unsigned us = 0; us < 200 && !(rd32(cc, kPllMode) & kPllLock); ++us) IODelay(1);
+        if (!(rd32(cc, kPllMode) & kPllLock)) {
+            error = -ETIMEDOUT;
+        } else {
+            wr32(cc, kPllUser, rd32(cc, kPllUser) | kPllOutputs);
+            wr32(cc, kPllMode, rd32(cc, kPllMode) | kPllOutCtrl);
+            gDisplayPll = false;
+        }
+    }
+    if (!error && !configureCoreClock(cc, gDisplayCfg)) error = -EBUSY;
+    if (!error) gDisplayCfg = 0;
+    unmapWindow(cc);
+    return error;
+}
+}
+
+extern "C" int fuxi_mm_display_sleep(int asleep) {
+    int error = 0;
+    if (asleep) {
+        {
+            AppsSmmuLock guard;
+            if (!guard.ready() || !ensureResourcesLocked()) return -EBUSY;
+            if (gDisplayCfg) return 0;
+            error = parkDisplayClock();
+        }
+        if (error) return error;
+        if (&fuxi_icc_sleep) error = fuxi_icc_sleep(1);
+        AppsSmmuLock guard;
+        if (!guard.ready()) return -EBUSY;
+        if (!gMm.state.clients_mask && !voteIdleLocked(true)) error = -EIO;
+        return error;
+    }
+    {
+        AppsSmmuLock guard;
+        if (!guard.ready()) return -EBUSY;
+        if (!gDisplayCfg) return 0;
+        if (!gMm.state.clients_mask && !voteIdleLocked(false)) return -EIO;
+    }
+    if (&fuxi_icc_sleep) error = fuxi_icc_sleep(0);
+    AppsSmmuLock guard;
+    if (!guard.ready()) return -EBUSY;
+    if (const int clock = restoreDisplayClock()) return clock;
+    if (gIdleRails && !gMm.state.clients_mask) (void)voteIdleLocked(true);
+    return error;
+}
 
 extern "C" int fuxi_mm_idle_control(int set, int value) {
     if (!set) return (int)gIdleRails;
@@ -246,6 +389,7 @@ static int railsOn(uint32_t client_bit, bool writeMm1) {
     if (!guard.ready()) return -EBUSY;
     const int plan = fuxi_mm_rail_plan_get(&gMm.state, client_bit);
     if (plan < 0) return -EINVAL;
+    if (client_bit == FUXI_MM_CLIENT_CAMERA) gMm.cameraTop = true;
     if (plan == 0) return 0;
     const bool ok = ensureResourcesLocked() &&
                     sendActiveOneLocked(gMm.mxcAddr, gMm.mxcNom) &&

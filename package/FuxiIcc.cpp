@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/errno.h>
 #include "AppsSmmuLock.h"
+#include "FuxiCanvas.h"
 #define FUXI_ICC_API
 #include "FuxiIcc.h"
 extern "C" {
@@ -595,6 +596,34 @@ extern "C" int fuxi_icc_enable_client(const char *client, int enable) {
     return -ENOENT;
 }
 
+// The fixed clients' votes while the system sleeps, as their drivers' suspend functions leave them in the stock kernel. The UFS and
+// touch drivers take theirs back by themselves. The display's path to memory keeps the smallest vote: its power domain stays on, and
+// MM0 does not acknowledge zero before that is off.
+extern "C" int fuxi_icc_sleep(int asleep) {
+    if (!__atomic_load_n(&gOn, __ATOMIC_ACQUIRE)) return -ENODEV;
+    IccGuard guard;
+    if (!guard.lock) return -ENOMEM;
+    int error = 0;
+    static uint32_t avg, peak;             // dpu-mnoc's own request while it is lowered
+    for (const FixedClient &c : fixedClients) {
+        if (c.src == FUXI_ICC_MASTER_UFS_MEM || c.dst == FUXI_ICC_SLAVE_UFS_MEM_CFG || !strncmp(c.name, "spi4", 4)) continue;
+        for (fuxi_icc_path &path : gPath) {
+            if (!path.hops || strncmp(path.client, c.name, sizeof path.client)) continue;
+            Request &first = path.request[0];
+            int e = 0;
+            if (c.src == FUXI_ICC_MASTER_MDP) {
+                if (asleep && !peak) {avg = first.avg; peak = first.peak; e = setBandwidth(path, 1, 1);}
+                else if (!asleep && peak) {e = setBandwidth(path, avg, peak); if (!e) avg = peak = 0;}
+            } else if (first.enabled != !asleep) {
+                for (unsigned h = 0; h < path.hops; ++h) path.request[h].enabled = !asleep;
+                e = setBandwidth(path, first.avg, first.peak);
+            }
+            if (e && !error) error = e;
+        }
+    }
+    return error;
+}
+
 // The UFS driver's votes (ufs-qcom.c __ufs_qcom_set_bus_vote: ufs-ddr, then cpu-ufs).
 extern "C" int native_ufs_bus_vote(int on) {
     const int ddr = fuxi_icc_enable_client("ufs-ddr", on), cfg = fuxi_icc_enable_client("cpu-ufs", on);
@@ -613,11 +642,16 @@ extern "C" void fuxi_icc_put(struct fuxi_icc_path *path) {
 
 extern "C" void fuxi_icc_start(void) {
     static bool started;
+    uint32_t displayAvg = 0;
     if (__atomic_exchange_n(&started, true, __ATOMIC_ACQ_REL)) return;
     for (const FixedClient &c : fixedClients) {
         struct fuxi_icc_path *path = fuxi_icc_get(c.name, c.src, c.dst, FUXI_ICC_TAG_ACTIVE_ONLY);
         if (!path) return;
-        if (const int error = fuxi_icc_set_bw(path, c.avg, c.peak)) printf("[fuxi-icc] %s: error %d\n", c.name, error);
+        uint32_t avg = c.avg, w = 0, h = 0;
+        // _dpu_plane_calc_bw of a scaled layer: fetched width x lines sent x refresh rate x 4 bytes x fetched lines / shown lines.
+        if (c.src == FUXI_ICC_MASTER_MDP && fuxi_canvas(&w, &h)) displayAvg = (uint32_t)((uint64_t)w * 2684 * 120 * 4 / 1000 * h / FUXI_PANEL_H);
+        if (displayAvg && (c.src == FUXI_ICC_MASTER_MDP || !strcmp(c.name, "dpu-ebi"))) avg = displayAvg;
+        if (const int error = fuxi_icc_set_bw(path, avg, c.peak)) printf("[fuxi-icc] %s: error %d\n", c.name, error);
     }
     IccGuard guard;
     if (guard.lock && gOn) endBootPhase();

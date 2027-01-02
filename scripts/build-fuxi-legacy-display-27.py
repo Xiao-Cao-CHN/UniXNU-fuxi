@@ -101,6 +101,10 @@ PROTOTYPES = {
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     'create_default_fb_surface': 'void create_default_fb_surface()',
     'protectionBits': 'uint64_t protectionBits()',
+    'setNotifyTagMaskGated': 'IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0',
+    'setFrameInfoNotificationState': 'IOReturn setFrameInfoNotificationState(void *,bool)=0',
+    'doSwapInfoNotify': 'IOReturn doSwapInfoNotify(void *,const void *)=0',
+    'finfoSupportIOSharedQueue': 'bool finfoSupportIOSharedQueue()',
 }
 
 by_slot = {slot: name for name, slot in abi['methods'].items()}
@@ -128,6 +132,10 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
+// Every completed swap tells its clients when it was shown (type 3 notifications); the render server's timer follows those times.
+#define NATIVE_LEGACY_SWAP_INFO 1
+static constexpr unsigned kLegacyCurrentSwap={D['current']},kRequestDropReasons={R['drop_reasons']},kRequestSwapInfoB={R['swap_info_b']};
+static constexpr unsigned kNotifyAsyncReference={abi['notify']['async_reference']},kNotifyMask={abi['notify']['mask']},kNotifyLastTime={abi['notify']['last_time']};
 {PROTECTION_DEFINE}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
@@ -325,6 +333,7 @@ thermal_probe_source = pkg / 'ThermalProbe.cpp'
 thermal_level_source = pkg / 'ThermalLevel.cpp'
 cpufreq_probe_source = pkg / 'CpuFreqProbe.cpp'
 icc_source = pkg / 'FuxiIcc.cpp'
+llcc_source = pkg / 'FuxiLlcc.cpp'
 
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(pkg)])
 
@@ -498,6 +507,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      OUT / 'ThermalLevel.o', thermal_level_late])
 compile_cpp(cpufreq_probe_source, OUT / 'CpuFreqProbe.o', extra=['-I', str(pkg)])
 compile_cpp(icc_source, OUT / 'FuxiIcc.o', extra=['-I', str(pkg)])
+compile_cpp(llcc_source, OUT / 'FuxiLlcc.o', extra=['-I', str(pkg)])
 compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
     '-I', str(pkg),
     '-I', str(ROOT / 'drivers/Adreno740'),
@@ -589,7 +599,7 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'BoardClock.o',
-     OUT / 'ThermalProbe.o', thermal_level_late, OUT / 'CpuFreqProbe.o', OUT / 'FuxiIcc.o', OUT / 'GpuPowerProbe.o',
+     OUT / 'ThermalProbe.o', thermal_level_late, OUT / 'CpuFreqProbe.o', OUT / 'FuxiIcc.o', OUT / 'FuxiLlcc.o', OUT / 'GpuPowerProbe.o',
      gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])
@@ -633,6 +643,7 @@ sources = [
     pkg / 'ShengPowerPolicy.h',
     cpufreq_probe_source,
     icc_source,
+    llcc_source,
     gpu_probe_source,
     pkg / 'GpuPowerBoard.h',
     pkg / 'GpuDcvsPolicy.h',

@@ -117,15 +117,16 @@ int alarmOff() {
     if (!rc) rc = br_write8(gChn.va, gAlarm, kAlarmCtrl2, ctrl2 | kAlarmClear);
     return rc;
 }
-// The alarm's interrupt: rising edge, latched state cleared, enabled. The alarm itself stays off until it is armed.
-void setupAlarm() {
-    gAlarm = findApid(kAlarmPpid);
-    int owner = -1;
-    gRtc = bc_find(&gArb, gApids, BC_RTC_PPID, &owner);
-    fuxi_rtc_alarm_stats[4] = gAlarm;
-    if (gAlarm < 0 || gRtc < 0) {fuxi_rtc_alarm_stats[0] = -1; return;}
-    gAlarmLock = IOSimpleLockAlloc();
-    if (!gAlarmLock) {fuxi_rtc_alarm_stats[0] = -2; return;}
+// The arbiter can drop or refuse a command while the system starts; the whole sequence then runs again, for up to a second.
+template <typename Step> int retried(Step step) {
+    int rc = step();
+    for (unsigned tries = 0; rc && tries < 20; ++tries) {
+        IOSleep(50);
+        rc = step();
+    }
+    return rc;
+}
+int armAlarmInterrupt() {
     uint8_t type = 0, high = 0, low = 0;
     int rc = alarmOff();
     if (!rc) rc = br_read8(gObs.va, &gArb, gAlarm, kSetType, &type);
@@ -136,6 +137,18 @@ void setupAlarm() {
     if (!rc) rc = br_write8(gChn.va, gAlarm, kPolLow, low & static_cast<uint8_t>(~kAlarmIrqBit));
     if (!rc) rc = br_write8(gChn.va, gAlarm, kLatchedClr, kAlarmIrqBit);
     if (!rc) rc = br_write8(gChn.va, gAlarm, kEnSet, kAlarmIrqBit);
+    return rc;
+}
+// The alarm's interrupt: rising edge, latched state cleared, enabled. The alarm itself stays off until it is armed.
+void setupAlarm() {
+    gAlarm = findApid(kAlarmPpid);
+    int owner = -1;
+    gRtc = bc_find(&gArb, gApids, BC_RTC_PPID, &owner);
+    fuxi_rtc_alarm_stats[4] = gAlarm;
+    if (gAlarm < 0 || gRtc < 0) {fuxi_rtc_alarm_stats[0] = -1; return;}
+    gAlarmLock = IOSimpleLockAlloc();
+    if (!gAlarmLock) {fuxi_rtc_alarm_stats[0] = -2; return;}
+    const int rc = retried(armAlarmInterrupt);
     if (rc) {fuxi_rtc_alarm_stats[3] = rc; fuxi_rtc_alarm_stats[0] = -3; return;}
     *apidReg(gAlarm, kAccEnable) = 1;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -225,8 +238,8 @@ bool setup() {
     gPon = findApid(kPonPpid); gGpio = findApid(kGpioPpid);
     native_buttons_stats[4] = gPon; native_buttons_stats[5] = gGpio;
     if (gPon < 0) {fail(4, -2); return false;}
-    int rc = armPeripheral(gPon, kPowerBit | kResinBit);
-    if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
+    int rc = retried([] {return armPeripheral(gPon, kPowerBit | kResinBit);});
+    if (!rc && gGpio >= 0) rc = retried([] {return armPeripheral(gGpio, kGpioBit);});
     if (rc) {fail(5, rc); return false;}
     setupAlarm();
     // PDC pin 1: level high, enabled.

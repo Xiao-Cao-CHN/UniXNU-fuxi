@@ -74,6 +74,7 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->suspend_wanted = b->suspend_acked = b->suspend_in_flight = -1;
     b->thermal_wanted = b->thermal_acked = b->thermal_in_flight = -1;
     b->wls_thermal_wanted = b->wls_thermal_acked = b->wls_thermal_in_flight = -1;
+    b->input_wanted = b->input_acked = b->input_in_flight = -1;
 }
 
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
@@ -152,12 +153,19 @@ void sheng_battmgr_set_wls_thermal_level(ShengBattmgr *b, int level)
     b->wls_thermal_tries = 0;
 }
 
+void sheng_battmgr_set_input_suspend(ShengBattmgr *b, int on)
+{
+    if (!b || b->input_wanted == (on != 0)) return;
+    b->input_wanted = on != 0;
+    b->input_tries = 0;
+}
+
 int sheng_battmgr_busy(const ShengBattmgr *b)
 {
     if (!b) return 0;
     return b->in_flight || b->limit_in_flight ||
            b->suspend_in_flight >= 0 || b->thermal_in_flight >= 0 ||
-           b->wls_thermal_in_flight >= 0;
+           b->wls_thermal_in_flight >= 0 || b->input_in_flight >= 0;
 }
 
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
@@ -228,6 +236,16 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->wls_thermal_in_flight = b->wls_thermal_wanted;
         b->wls_thermal_acked = -1;
         b->wls_thermal_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->input_wanted >= 0 && b->input_wanted != b->input_acked && b->input_tries < 3) {
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND);
+        put32(out + 20, (uint32_t)b->input_wanted);
+        b->input_in_flight = b->input_wanted;
+        b->input_acked = -1;
+        b->input_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->limit_due) {
@@ -424,6 +442,7 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
     }
     if (b->thermal_in_flight >= 0) {b->thermal_in_flight = -1; b->thermal_result = -60; b->timeouts++; return;}
     if (b->wls_thermal_in_flight >= 0) {b->wls_thermal_in_flight = -1; b->wls_thermal_result = -60; b->timeouts++; return;}
+    if (b->input_in_flight >= 0) {b->input_in_flight = -1; b->input_result = -60; b->timeouts++; return;}
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
@@ -457,6 +476,14 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
                 b->errors++;
             }
             b->wls_thermal_in_flight = -1;
+            return BmAnswer;
+        }
+        if (prop == SHENG_BATTMGR_INPUT_SUSPEND) {
+            if (b->input_in_flight < 0) {b->ignored++; return BmIgnored;}
+            b->input_result = (int32_t)le32(data + 20);
+            if (!b->input_result) b->input_acked = b->input_in_flight;
+            else b->errors++;
+            b->input_in_flight = -1;
             return BmAnswer;
         }
         if (prop == SHENG_BATTMGR_SMART_CHG) {

@@ -226,6 +226,113 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_icc_client, CTLTYPE_STRING | CTLFLAG_RW | CT
 static const char d_icc[] BDE_DC = "Bus bandwidth clients and the votes of the bus clock managers";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_icc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_icc, "A", d_icc);
 
+/* The performance counters of one thread (XNU sched_prim.c sheng_pmu_switch). "<thread id> <event 1> ... <event 6>" starts a count, "0"
+ * ends it; reading gives one line per kind of core that the thread ran on: time in ns, cycles, the six events. */
+extern volatile uint64_t sheng_pmu_thread __attribute__((weak_import)), sheng_pmu_sum[3][8];
+extern volatile uint32_t sheng_pmu_event[6];
+static int unixnu_pmu SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    char text[640] = "";
+    if (!&sheng_pmu_thread) return ENOTSUP;
+    size_t n = 0;
+    static const char *const kCore[] = {"silver", "gold", "prime"};
+    for (unsigned c = 0; c < 3; ++c) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(sheng_pmu_sum[c][0], &ns);
+        if (ns && n < sizeof text) n += (size_t)scnprintf(text + n, sizeof text - n, "%s %llu %llu %llu %llu %llu %llu %llu %llu\n", kCore[c], ns, sheng_pmu_sum[c][1],
+            sheng_pmu_sum[c][2], sheng_pmu_sum[c][3], sheng_pmu_sum[c][4], sheng_pmu_sum[c][5], sheng_pmu_sum[c][6], sheng_pmu_sum[c][7]);
+    }
+    int error = sysctl_handle_string(oidp, text, sizeof text, req);
+    if (error || !req->newptr) return error;
+    error = unixnu_require_root(req);
+    if (error) return error;
+    uint64_t v[7] = {0};
+    const char *p = text;
+    for (unsigned i = 0; i < 7 && *p; ++i) {
+        char *end = NULL;
+        v[i] = strtouq(p, &end, 0);
+        if (end == p) break;
+        for (p = end; *p == ' '; ++p) {}
+    }
+    sheng_pmu_thread = 0;
+    IOSleep(20);
+    if (!v[0]) return 0;
+    for (unsigned c = 0; c < 3; ++c) for (unsigned i = 0; i < 8; ++i) sheng_pmu_sum[c][i] = 0;
+    for (unsigned i = 0; i < 6; ++i) sheng_pmu_event[i] = (uint32_t)v[i + 1];
+    sheng_pmu_thread = v[0];
+    return 0;
+}
+extern uint32_t sheng_walt_frame_prime __attribute__((weak_import));
+static int unixnu_frame_prime SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    if (!&sheng_walt_frame_prime) return ENOTSUP;
+    int value = (int)sheng_walt_frame_prime;
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const int auth = unixnu_require_root(req);
+    if (auth) return auth;
+    sheng_walt_frame_prime = value != 0;
+    return 0;
+}
+static const char d_frame_prime[] BDE_DC = "Threads that build an app's frames run on the prime core";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_frame_prime, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_frame_prime, "I", d_frame_prime);
+static const char d_pmu[] BDE_DC = "Performance counters of one thread: write its id and six events, read the sums";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pmu, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_pmu, "A", d_pmu);
+
+extern volatile uint64_t fuxi_usb_pause_until __attribute__((weak_import));
+static int unixnu_usb_pause SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    if (!&fuxi_usb_pause_until) return ENOTSUP;
+    const uint64_t now = mach_continuous_time(), until = fuxi_usb_pause_until;
+    uint64_t ns = 0;
+    if (until > now) absolutetime_to_nanoseconds(until - now, &ns);
+    int seconds = (int)(ns / 1000000000ull);
+    const int error = sysctl_handle_int(oidp, &seconds, 0, req);
+    if (error || !req->newptr) return error;
+    const int auth = unixnu_require_root(req);
+    if (auth) return auth;
+    if (seconds < 0 || seconds > 7200) return EINVAL;
+    uint64_t span = 0;
+    nanoseconds_to_absolutetime((uint64_t)seconds * 1000000000ull, &span);
+    fuxi_usb_pause_until = seconds ? now + span : 1;
+    return 0;
+}
+static const char d_usb_pause[] BDE_DC = "Seconds for which the phone runs on its battery with the cable in, at most 7200; ends at 15 %";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_pause, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_usb_pause, "I", d_usb_pause);
+
+extern size_t fuxi_llcc_text(char *out, size_t capacity) __attribute__((weak_import));
+extern int fuxi_llcc_slice(unsigned slice, int on) __attribute__((weak_import));
+extern int fuxi_llcc_steps(unsigned steps) __attribute__((weak_import));
+static int unixnu_llcc SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    enum { kBytes = 8192 };
+    if (!&fuxi_llcc_text) return ENOTSUP;
+    if (req->newptr) {
+        char text[8] = "";
+        const int auth = unixnu_require_root(req);
+        if (auth) return auth;
+        const int error = sysctl_handle_string(oidp, text, sizeof text, req);
+        if (error) return error;
+        char *end = NULL;
+        if (!strncmp(text, "do=", 3)) return fuxi_llcc_steps((unsigned)strtouq(text + 3, NULL, 0)) ? EIO : 0;
+        const unsigned slice = (unsigned)strtouq(text, &end, 10);
+        if (end == text || *end != '=') return EINVAL;
+        return fuxi_llcc_slice(slice, end[1] == '1') ? EIO : 0;
+    }
+    if (!req->oldptr) {
+        req->oldidx = kBytes;
+        return 0;
+    }
+    char *text = IOMallocData(kBytes);
+    if (!text) return ENOMEM;
+    const size_t bytes = fuxi_llcc_text(text, kBytes);
+    const int error = bytes ? SYSCTL_OUT(req, text, bytes) : ENXIO;
+    IOFreeData(text, kBytes);
+    return error;
+}
+static const char d_llcc[] BDE_DC = "Slices of the system level cache; <slice>=0 or 1 switches one of the always active ones";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_llcc, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_llcc, "A", d_llcc);
+
 extern size_t fuxi_mm_rail_text(char *out, size_t capacity) __attribute__((weak_import));
 static int unixnu_mm SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -500,7 +607,7 @@ static int unixnu_soc_sleep SYSCTL_HANDLER_ARGS {
 }
 static int unixnu_wifi_sleep_control(int set, int value) {
     if (!set) return (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
-    if (value < 0 || value > 2) return -2;
+    if (value < 0 || value > 3) return -2;
     __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
     return 0;
 }
@@ -508,7 +615,7 @@ static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
     return &sheng_wifi_sleep_off_enabled ? unixnu_sleep_int(oidp, req, unixnu_wifi_sleep_control) : ENOTSUP;
 }
-static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across system sleep (0 stay associated, 1 radio off, 2 also MHI M3)";
+static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across system sleep (0 stay associated, 1 radio off, 2 also MHI M3, 3 associated with wake on wireless LAN)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
 static const char d_sleep_auto[] BDE_DC = "Automatic system sleep (0 held awake, 1 iOS sleeps by itself)";
 static const char d_sleep_after[] BDE_DC = "Seconds a sleep test lasts (5 to 20)";
@@ -528,6 +635,15 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_soc_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTL
 extern volatile uint64_t sheng_frame_gaps[12] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_frame_lag[8] __attribute__((weak_import));      // refreshes shown after the requested time: -2 to 4, unknown
 extern volatile uint32_t native_legacy_timed_present __attribute__((weak_import));
+extern volatile uint64_t native_legacy_frame_log[1024][3] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_frame_log_count __attribute__((weak_import));
+static int unixnu_frame_log SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&native_legacy_frame_log) return ENOTSUP;
+    return SYSCTL_OUT(req, (const void *)(uintptr_t)native_legacy_frame_log, sizeof(native_legacy_frame_log));
+}
+static const char d_frame_log[] BDE_DC = "The last 1024 frames: accepted, requested and shown time in 24 MHz ticks";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_frame_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_frame_log, "S", d_frame_log);
 static int unixnu_frames SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     if (!&sheng_frame_gaps) return ENOTSUP;
@@ -560,7 +676,7 @@ static const char d_prime_rule[] BDE_DC = "Threads that get the prime core: 0 fo
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_prime_rule, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_prime_rule, "I", d_prime_rule);
 static int unixnu_timed_present_control(int set, int value) {
     if (!set) return (int)native_legacy_timed_present;
-    if (value < 0 || value > 1) return -2;
+    if (value < 0 || value > 2) return -2;
     native_legacy_timed_present = (uint32_t)value;
     return 0;
 }
@@ -568,7 +684,7 @@ static int unixnu_timed_present SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
     return &native_legacy_timed_present ? unixnu_sleep_int(oidp, req, unixnu_timed_present_control) : ENOTSUP;
 }
-static const char d_timed_present[] BDE_DC = "Swaps wait for the display time the compositor asked for (boot argument gop-timed-present)";
+static const char d_timed_present[] BDE_DC = "Swaps wait for the display time the compositor asked for: 0 off, 1 except targets just under a refresh late, 2 all (boot argument gop-timed-present)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_timed_present, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_timed_present, "I", d_timed_present);
 extern int sheng_cpufreq_floor_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_clocks_text(char *out, size_t capacity, int clear) __attribute__((weak_import));
@@ -576,6 +692,39 @@ static int unixnu_cpu_floor SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
     return &sheng_cpufreq_floor_control ? unixnu_sleep_int(oidp, req, sheng_cpufreq_floor_control) : ENOTSUP;
 }
+extern int sheng_cpufreq_mem_floor_control(int set, int value) __attribute__((weak_import));
+static int unixnu_mem_floor SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &sheng_cpufreq_mem_floor_control ? unixnu_sleep_int(oidp, req, sheng_cpufreq_mem_floor_control) : ENOTSUP;
+}
+static const char d_mem_floor[] BDE_DC = "Held at their highest for a measurement: 1 the L3, 2 LLCC and DDR, 3 all";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_mem_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_mem_floor, "I", d_mem_floor);
+extern int native_adreno_peek_oldest(uint64_t iova, uint32_t *out, uint32_t count) __attribute__((weak_import));
+static int unixnu_gpu_peek SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&native_adreno_peek_oldest) return ENOTSUP;
+    uint64_t at = 0;
+    uint32_t words[128];
+    int error = req->newptr ? SYSCTL_IN(req, &at, sizeof at) : 0;
+    for (size_t left = req->oldptr ? req->oldlen / 4 : 0; !error && left;) {
+        const uint32_t n = left < 128 ? (uint32_t)left : 128;
+        if (native_adreno_peek_oldest(at, words, n)) return EFAULT;
+        error = SYSCTL_OUT(req, words, n * 4ul);
+        if (!at) break;
+        at += n * 4ul;
+        left -= n;
+    }
+    return error;
+}
+static const char d_gpu_peek[] BDE_DC = "GPU memory of the oldest unfinished job: write the address, read the words (address 0: process, fence, ring words)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_peek, "S", d_gpu_peek);
+extern int sheng_cpufreq_scroll_control(int set, int value) __attribute__((weak_import));
+static int unixnu_scroll_hint SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    return &sheng_cpufreq_scroll_control ? unixnu_sleep_int(oidp, req, sheng_cpufreq_scroll_control) : ENOTSUP;
+}
+static const char d_scroll_hint[] BDE_DC = "A touch starts the stock scroll hint: minimum clocks and a low bar for the prime core until frames stop";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_scroll_hint, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_scroll_hint, "I", d_scroll_hint);
 static const char d_cpu_floor[] BDE_DC = "Lowest CPU frequency in MHz held for a measurement (0 governor)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpu_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_cpu_floor, "I", d_cpu_floor);
 static int unixnu_cpu_clocks SYSCTL_HANDLER_ARGS {
@@ -613,6 +762,16 @@ static int unixnu_gpu_clocks SYSCTL_HANDLER_ARGS {
 }
 static const char d_gpu_clocks[] BDE_DC = "GPU since the last read: mean MHz, busy per mille, mean MHz while busy, busy us; boosts for late frames since boot";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_clocks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_clocks, "A", d_gpu_clocks);
+extern int coachz_baseband_services_text(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_modem_services SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char out[512] = {0};
+    if (!&coachz_baseband_services_text) return ENOTSUP;
+    (void)coachz_baseband_services_text(out, sizeof out);
+    return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+static const char d_modem_services[] BDE_DC = "QMI services the modem announced (service:instance, hex)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_modem_services, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_modem_services, "A", d_modem_services);
 static const char d_gpu_level[] BDE_DC = "GPU level held for a measurement (0 governor, 1 to 8 for 220 to 680 MHz)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_gpu_level, "I", d_gpu_level);
 

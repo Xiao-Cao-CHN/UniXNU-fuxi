@@ -855,6 +855,7 @@ struct WifiCmd {
 
 WifiCmd *gCmdHead, *gCmdTail;
 bool gSleepRadioOff, gSleepM3;   // the command worker's: radio off, and MHI in M3, for the current system sleep
+volatile bool gSleepWow;         // joined, with the firmware waking the host
 
 // Disconnect and wait for lower station teardown (< NW_STA_AUTH) on the serialized command worker.
 int drain_disconnect_worker(unsigned timeout_ms) {
@@ -899,8 +900,36 @@ int wait_m3(unsigned timeout_ms) {
 
 // System sleep with the radio off (UniXNU-sheng package/WifiNet.cpp sheng_wifi_sleep_radio): link down, radio off, and at level 2 the
 // WoW handshake and MHI M3 without a firmware reload. The control state keeps the radio wanted on, so wifid joins again after the wake.
+void wow_sleep() {
+  uint32_t ipv4[NW_WOW_IPV4_MAX]; uint8_t ipv6[NW_WOW_IPV6_MAX][16]; unsigned count4 = 0, count6 = 0;
+  static const sa_family_t families[] = {AF_INET, AF_INET6};
+  for (sa_family_t family : families) {
+    ifaddr_t *list = nullptr;
+    if (ifnet_get_address_list_family(gIf, &list, family) || !list) continue;
+    for (ifaddr_t *at = list; *at; ++at) {
+      struct sockaddr_in6 a = {};   // the larger one
+      if (ifaddr_address(*at, reinterpret_cast<struct sockaddr *>(&a), sizeof a)) continue;
+      if (family == AF_INET && count4 < NW_WOW_IPV4_MAX) memcpy(&ipv4[count4++], &reinterpret_cast<struct sockaddr_in *>(&a)->sin_addr, 4);
+      if (family == AF_INET6 && count6 < NW_WOW_IPV6_MAX) {
+        memcpy(ipv6[count6], &a.sin6_addr, 16);
+        if (IN6_IS_ADDR_LINKLOCAL(&a.sin6_addr)) ipv6[count6][2] = ipv6[count6][3] = 0;   // the kernel keeps the scope there
+        ++count6;
+      }
+    }
+    ifnet_free_address_list(list);
+  }
+  int state = nw_wifi_wow_request(ipv4, count4, ipv6, count6);
+  if (!state) state = wait_m3(8000);
+  if (state == NW_M3_SUSPENDED) gSleepWow = true;
+  log(6, "wifi-net: wake on wireless LAN %d, %u and %u addresses", state, count4, count6);
+}
+
 void radio_sleep(uint32_t level) {
   nw_wifi_status now; nw_wifi_status_get(&now);
+  if (level == 3u) {
+    if (now.state == NW_STA_UP && !gSleepWow) wow_sleep();
+    return;
+  }
   if (gSleepRadioOff || now.state == NW_STA_OFF) return;
   // Nobody asked to leave the network: the link goes down as it does when it is lost, which is what makes wifid join again.
   on_link_lost(3 /* deauthenticated because the station is leaving */);
@@ -920,6 +949,12 @@ void radio_sleep(uint32_t level) {
 }
 
 void radio_wake() {
+  if (gSleepWow) {
+    nw_wifi_m3_request(0);
+    log(6, "wifi-net: wake on wireless LAN over, %d", wait_m3(8000));
+    gSleepWow = false;
+    return;
+  }
   if (!gSleepRadioOff) return;
   gSleepRadioOff = false;
   int state = NW_M3_AWAKE;
@@ -2411,8 +2446,10 @@ extern "C" void fuxi_wifi_display_power(bool on) {
     wifiDisplayPowerApply(on);
   }
 }
-// Wi-Fi across a system sleep, kern.unixnu_wifi_sleep_off: 0 associated and idle, 1 radio off, 2 also MHI M3.
-extern "C" { volatile uint32_t sheng_wifi_sleep_off_enabled; }
+// Wi-Fi across a system sleep, kern.unixnu_wifi_sleep_off: 0 associated and idle, 1 radio off, 2 also MHI M3, 3 associated in MHI M3 with wake on
+// wireless LAN.
+extern "C" int sheng_wifi_wow_armed(void) { return gSleepWow; }
+extern "C" { volatile uint32_t sheng_wifi_sleep_off_enabled = 3; }
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   const bool on = !sleeping;
   const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
@@ -2422,7 +2459,7 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
     cmd.scan_type = level;
     (void)submit_cmd(cmd);
   }
-  if (on && gGrp && gSleepRadioOff) {
+  if (on && gGrp && (gSleepRadioOff || gSleepWow)) {
     WifiCmd cmd{};
     cmd.kind = kCmdWake;
     (void)submit_cmd(cmd);
